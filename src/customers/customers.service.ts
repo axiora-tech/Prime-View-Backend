@@ -132,6 +132,13 @@ export class CustomersService {
     }
 
     // Lock check
+    if (plot.lockReason === 'booking_request_pending') {
+      throw new ConflictException({
+        error: 'BOOKING_REQUEST_PENDING',
+        message: 'Booking request pending for this plot',
+      });
+    }
+
     if (plot.lockedBy && plot.lockedBy !== session.adminId) {
       if (plot.lockedAt && Date.now() - plot.lockedAt.getTime() <= 10 * 60 * 1000) {
         throw new ConflictException({

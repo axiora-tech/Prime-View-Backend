@@ -136,7 +136,8 @@ export class PlotsService {
       });
 
       return plots.map((p) => {
-        const isLockActive = Boolean(p.lockedBy && p.lockedAt && p.lockedAt >= expiryThreshold);
+        const isLongLock = p.lockReason === 'booking_request_pending';
+        const isLockActive = Boolean(p.lockedBy && (isLongLock || (p.lockedAt && p.lockedAt >= expiryThreshold)));
         const lockedBy = isLockActive ? p.lockedBy : null;
         const lockedByName = isLockActive ? (p.lockedByName || 'Admin') : null;
         const lockedAt = isLockActive && p.lockedAt ? p.lockedAt.toISOString() : null;
@@ -283,6 +284,7 @@ export class PlotsService {
           isAdjustment: false,
           category: { not: 'amenity' },
           status: { notIn: [PlotStatus.booked, PlotStatus.allotted, PlotStatus.disputed] },
+          lockReason: { not: 'booking_request_pending' },
           OR: [
             { lockedBy: null },
             { lockedBy: session.adminId },
@@ -314,6 +316,12 @@ export class PlotsService {
           throw new BadRequestException({
             error: 'AMENITY_NOT_SELLABLE',
             message: 'Amenity plots cannot be locked, reserved or booked',
+          });
+        }
+        if (currentPlot.lockReason === 'booking_request_pending') {
+          throw new ConflictException({
+            error: 'BOOKING_REQUEST_PENDING',
+            message: 'Booking request pending for this plot',
           });
         }
         if (currentPlot.status === PlotStatus.booked || currentPlot.status === PlotStatus.allotted || currentPlot.status === PlotStatus.disputed) {
@@ -400,6 +408,13 @@ export class PlotsService {
         throw new NotFoundException({ error: 'PLOT_NOT_FOUND', message: 'Plot not found' });
       }
 
+      if (plot.lockReason === 'booking_request_pending') {
+        throw new ConflictException({
+          error: 'BOOKING_REQUEST_PENDING',
+          message: 'Cannot release lock: A booking request is currently pending for this plot.',
+        });
+      }
+
       if (plot.lockedBy !== session.adminId && session.role !== 'super_admin') {
         throw new ForbiddenException({
           error: 'UNAUTHORIZED_RELEASE',
@@ -473,6 +488,13 @@ export class PlotsService {
       const plot = plots[0];
       if (!plot) {
         throw new NotFoundException({ error: 'PLOT_NOT_FOUND', reason: 'PLOT_NOT_FOUND', message: 'Plot not found' });
+      }
+
+      if (plot.lockReason === 'booking_request_pending') {
+        throw new ConflictException({
+          error: 'BOOKING_REQUEST_PENDING',
+          message: 'Booking request pending for this plot',
+        });
       }
 
       if (plot.isAdjustment) {
@@ -669,6 +691,13 @@ export class PlotsService {
           error: 'OUT_OF_SCOPE',
           reason: 'OUT_OF_SCOPE',
           message: 'You do not have access to this block',
+        });
+      }
+
+      if (plot.lockReason === 'booking_request_pending') {
+        throw new ConflictException({
+          error: 'BOOKING_REQUEST_PENDING',
+          message: 'Booking request pending for this plot',
         });
       }
 
@@ -1121,6 +1150,13 @@ export class PlotsService {
       });
     }
 
+    if (plot.lockReason === 'booking_request_pending') {
+      throw new ConflictException({
+        error: 'BOOKING_REQUEST_PENDING',
+        message: 'Cannot adjust plot with pending booking request.',
+      });
+    }
+
     if (dto.isAdjustment) {
       if (plot.category !== 'residential' && plot.category !== 'commercial') {
         throw new BadRequestException({
@@ -1236,6 +1272,13 @@ export class PlotsService {
         throw new NotFoundException({
           error: 'PLOT_NOT_FOUND',
           message: 'Plot not found.',
+        });
+      }
+
+      if (plot.lockReason === 'booking_request_pending') {
+        throw new ConflictException({
+          error: 'BOOKING_REQUEST_PENDING',
+          message: 'Cannot update price of plot with pending booking request.',
         });
       }
 

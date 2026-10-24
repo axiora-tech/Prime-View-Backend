@@ -19,6 +19,7 @@ import { InventoryModule } from './inventory/inventory.module';
 import { HealthModule } from './health/health.module';
 import { JobsModule } from './jobs/jobs.module';
 import { InquiriesModule } from './inquiries/inquiries.module';
+import { BookingRequestsModule } from './booking-requests/booking-requests.module';
 
 @Module({
   imports: [
@@ -43,6 +44,7 @@ import { InquiriesModule } from './inquiries/inquiries.module';
     HealthModule,
     JobsModule,
     InquiriesModule,
+    BookingRequestsModule,
   ],
   controllers: [],
   providers: [
