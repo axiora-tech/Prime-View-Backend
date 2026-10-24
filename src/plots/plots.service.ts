@@ -260,7 +260,7 @@ export class PlotsService {
       }
     } else if (
       session.role !== 'super_admin' &&
-      !(session.permissions?.can_reserve && session.permissions?.can_book && session.permissions?.can_view_master_plan) &&
+      !(session.permissions?.can_reserve && session.permissions?.can_book) &&
       !(session.permissions?.can_create_customer && session.permissions?.can_view_customers)
     ) {
       throw new ForbiddenException({
@@ -449,12 +449,11 @@ export class PlotsService {
    * Reserve a plot with an admin-specified token fee (Layer 1 Soft Reservation)
    */
   async reservePlot(plotId: string, dto: ReservePlotDto, session: any) {
-    const hasBox1 = session.role === 'super_admin' || Boolean(
+    const hasWrite = session.role === 'super_admin' || Boolean(
       session.permissions?.can_reserve &&
-      session.permissions?.can_book &&
-      session.permissions?.can_view_master_plan
+      session.permissions?.can_book
     );
-    if (!hasBox1) {
+    if (!hasWrite) {
       throw new ForbiddenException({
         error: 'FORBIDDEN',
         message: 'You do not have permission to reserve plots',
@@ -637,12 +636,11 @@ export class PlotsService {
    */
   async bookPlot(plotId: string, dto: BookPlotDto, session: any) {
     const t0 = Date.now();
-    const hasBox1 = session.role === 'super_admin' || Boolean(
+    const hasWrite = session.role === 'super_admin' || Boolean(
       session.permissions?.can_reserve &&
-      session.permissions?.can_book &&
-      session.permissions?.can_view_master_plan
+      session.permissions?.can_book
     );
-    if (!hasBox1) {
+    if (!hasWrite) {
       throw new ForbiddenException({
         error: 'FORBIDDEN',
         message: 'You do not have permission to book plots',

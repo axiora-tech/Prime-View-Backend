@@ -10,6 +10,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  ForbiddenException,
 } from '@nestjs/common';
 import { PlotsService } from './plots.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -41,6 +42,7 @@ export class PlotsController {
   }
 
   @Get(':id')
+  @RequirePermission('can_view_master_plan')
   async findOne(@Param('id') id: string, @CurrentSession() session: any) {
     return this.plotsService.findOne(id, session);
   }
@@ -52,6 +54,15 @@ export class PlotsController {
     @Body() dto: AcquireLockDto,
     @CurrentSession() session: any,
   ) {
+    if (session.role !== 'super_admin') {
+      const hasWrite = Boolean(session.permissions?.can_reserve && session.permissions?.can_book);
+      if (!hasWrite) {
+        throw new ForbiddenException({
+          reason: 'PERMISSION_DENIED',
+          message: 'You do not have permission to lock plots for reservation or booking.',
+        });
+      }
+    }
     return this.plotsService.acquireLock(id, dto, session);
   }
 
@@ -62,6 +73,7 @@ export class PlotsController {
   }
 
   @Post(':id/reserve')
+  @RequirePermission('can_reserve')
   @HttpCode(HttpStatus.CREATED)
   async reservePlot(
     @Param('id') id: string,
@@ -72,6 +84,7 @@ export class PlotsController {
   }
 
   @Post(':id/book')
+  @RequirePermission('can_book')
   @HttpCode(HttpStatus.CREATED)
   async bookPlot(
     @Param('id') id: string,

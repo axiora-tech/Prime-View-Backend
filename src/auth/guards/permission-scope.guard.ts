@@ -39,15 +39,24 @@ export class PermissionScopeGuard implements CanActivate {
     }
 
     if (requiredPermission && session.role !== 'super_admin') {
-      // 1. Group 1: Reserve, Book, Sort Reservations, and Master Plan
-      if (['can_reserve', 'can_book', 'can_view_master_plan'].includes(requiredPermission)) {
-        const hasBox1 = Boolean(
-          session.permissions?.can_reserve &&
-          session.permissions?.can_book &&
-          session.permissions?.can_view_master_plan
+      // 1a. View Master Plan (read-only)
+      if (requiredPermission === 'can_view_master_plan') {
+        const canView = Boolean(
+          session.permissions?.can_view_master_plan ||
+          (session.permissions?.can_reserve && session.permissions?.can_book)
         );
-        if (!hasBox1) {
-          throw new ForbiddenException({ reason: 'PERMISSION_DENIED', message: 'You do not have the required permission' });
+        if (!canView) {
+          throw new ForbiddenException({ reason: 'PERMISSION_DENIED', message: 'You do not have permission to view the master plan' });
+        }
+      }
+      // 1b. Reserve, Book, Sort Reservations (write actions)
+      else if (['can_reserve', 'can_book', 'can_sort_reservations'].includes(requiredPermission)) {
+        const canWrite = Boolean(
+          session.permissions?.can_reserve &&
+          session.permissions?.can_book
+        );
+        if (!canWrite) {
+          throw new ForbiddenException({ reason: 'PERMISSION_DENIED', message: 'You do not have permission to reserve or book plots' });
         }
       }
       // 2. Group 2: Create Customer Account and View Customer Directory
