@@ -17,10 +17,14 @@ export class ReservePlotDto {
   @IsOptional()
   customerEmail?: string;
 
+  @IsString()
+  @IsOptional()
+  customerCity?: string;
+
   @IsOptional()
   @Type(() => Number)
   @IsNumber()
-  @Min(1)
+  @Min(5000, { message: 'Minimum token fee is Rs 5,000.' })
   tokenFee?: number;
 
   @IsNumber()

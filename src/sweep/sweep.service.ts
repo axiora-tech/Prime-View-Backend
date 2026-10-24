@@ -87,6 +87,7 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
           where: {
             lockedBy: { not: null },
             lockedAt: { lt: plotLockExpiryThreshold },
+            lockReason: { not: 'booking_request_pending' },
           },
         });
 
@@ -95,7 +96,9 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
             where: { id: plot.id },
             data: {
               lockedBy: null,
+              lockedByName: null,
               lockedAt: null,
+              lockReason: null,
             },
           });
 
@@ -246,10 +249,11 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
             where: { id: res.plotId },
           });
 
-          // P2-02: Ensure unbooked plots restore to available, but NEVER revert allotted or disputed plots
+          // P2-02: Ensure unbooked plots restore to available, but NEVER revert allotted or disputed plots, or plots with pending booking requests
           if (
             currentPlot &&
             !['booked', 'allotted', 'disputed'].includes(currentPlot.status) &&
+            currentPlot.lockReason !== 'booking_request_pending' &&
             otherActiveRes === 0 &&
             isBooked === 0
           ) {

@@ -465,9 +465,8 @@ export class PlotsService {
 
     const now = new Date();
     const lockExpiryWindowMs = 10 * 60 * 1000;
-    // P2-02: Default hold duration is 24 hours (1 day)
-    const validHours = dto.validHours ?? (dto.validDays ? dto.validDays * 24 : 24);
-    const validUntil = new Date(now.getTime() + validHours * 60 * 60 * 1000);
+    // Enforce fixed 72-hour hold duration (3 days), ignoring client duration
+    const validUntil = new Date(now.getTime() + 72 * 60 * 60 * 1000);
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
       // 1. Concurrency Gate: Acquire row lock on plot
@@ -522,10 +521,11 @@ export class PlotsService {
         });
       }
 
-      if (dto.tokenFee !== undefined && (isNaN(Number(dto.tokenFee)) || Number(dto.tokenFee) <= 0)) {
+      const tokenFee = dto.tokenFee !== undefined ? Number(dto.tokenFee) : 5000;
+      if (isNaN(tokenFee) || tokenFee < 5000) {
         throw new BadRequestException({
           error: 'INVALID_TOKEN_FEE',
-          message: 'Token fee must be greater than zero.',
+          message: 'Minimum token fee is Rs 5,000.',
         });
       }
 
@@ -586,8 +586,9 @@ export class PlotsService {
           plotId: plot.id,
           customerName: dto.customerName.trim(),
           customerPhone: dto.customerPhone.trim(),
+          customerCity: dto.customerCity?.trim() || null,
           customerEmail: dto.customerEmail?.trim() || null,
-          tokenFee: dto.tokenFee || 50000,
+          tokenFee,
           validUntil,
           reservedByAdminId: session.adminId || session.username,
           reservedByAdminName: session.fullName || session.username,
