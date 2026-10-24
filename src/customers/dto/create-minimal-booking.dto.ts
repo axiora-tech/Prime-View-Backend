@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, Matches, IsNumber } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, Matches, IsNumber, IsEmail } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class CreateMinimalBookingDto {
@@ -12,20 +12,32 @@ export class CreateMinimalBookingDto {
 
   @IsString()
   @IsNotEmpty()
-  @Matches(/^\d{5}-\d{7}-\d{1}$/, {
-    message: 'CNIC must be exactly 13 digits in 00000-0000000-0 format.',
-  })
-  cnic: string;
-
-  @IsString()
-  @IsNotEmpty()
   city: string;
 
   @IsString()
-  @IsOptional()
-  @Matches(/^\d{5}-\d{7}-\d{1}$/, {
-    message: 'Next of Kin CNIC must be exactly 13 digits in 00000-0000000-0 format.',
+  @IsNotEmpty()
+  @Matches(/^(?:0\d{10}|0\d{3}-\d{7}|\+92\d{10})$/, {
+    message: 'Customer phone number must follow Pakistani format (e.g. 03001234567 or 0300-1234567).',
   })
+  phone: string;
+
+  @IsString()
+  @IsOptional()
+  @Matches(/^(?:\d{13}|\d{5}-\d{7}-\d{1})$/, {
+    message: 'CNIC must be 13 digits (e.g. 12345-1234567-1 or 1234512345671).',
+  })
+  cnic?: string;
+
+  @IsString()
+  @IsOptional()
+  email?: string;
+
+  @IsString()
+  @IsNotEmpty({ message: 'Payment Reference is required (e.g. cash, cheque #, or bank deposit slip ref).' })
+  paymentReference: string;
+
+  @IsString()
+  @IsOptional()
   nokCnic?: string;
 
   @IsString()
@@ -39,6 +51,10 @@ export class CreateMinimalBookingDto {
   @IsString()
   @IsOptional()
   customerId?: string;
+
+  @IsString()
+  @IsOptional()
+  matchedCustomerId?: string;
 
   @IsOptional()
   @Type(() => Number)

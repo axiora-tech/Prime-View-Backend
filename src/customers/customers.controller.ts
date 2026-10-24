@@ -39,6 +39,16 @@ export class CustomersController {
     return this.customersService.searchForPicker(session, q);
   }
 
+  @Get('match')
+  async matchCustomer(
+    @CurrentSession() session: any,
+    @Query('cnic') cnic?: string,
+    @Query('phone') phone?: string,
+    @Query('name') name?: string,
+  ) {
+    return this.customersService.matchCustomer(session, { cnic, phone, name });
+  }
+
   @Get()
   @RequirePermission('can_view_customers')
   async findAll(

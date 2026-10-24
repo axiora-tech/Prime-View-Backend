@@ -641,7 +641,113 @@ export class CustomersService {
     });
   }
 
+  async matchCustomer(
+    session: any,
+    query: { cnic?: string; phone?: string; name?: string },
+  ) {
+    const rawCnic = query.cnic ? query.cnic.trim() : '';
+    const rawPhone = query.phone ? query.phone.trim() : '';
+    const rawName = query.name ? query.name.trim() : '';
+
+    const cleanCnic = rawCnic.replace(/\D/g, '');
+    const cleanPhone = rawPhone.replace(/\D/g, '');
+
+    return this.prisma.withScopedSession(session, async (tx) => {
+      let cnicMatch: any = null;
+      let phoneMatch: any = null;
+      let nameMatches: any[] = [];
+
+      // 1. CNIC exact identity match
+      if (cleanCnic.length === 13) {
+        const formatted = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
+        const found = await tx.customer.findFirst({
+          where: {
+            OR: [{ cnic: cleanCnic }, { cnic: formatted }],
+          },
+          select: {
+            id: true,
+            fullName: true,
+            membershipNo: true,
+            cnic: true,
+            phone: true,
+            email: true,
+            city: true,
+            registrationStatus: true,
+          },
+        });
+        if (found) {
+          cnicMatch = found;
+        }
+      }
+
+      // 2. Phone match (suggestion only)
+      if (cleanPhone.length >= 10) {
+        const formattedLocal = cleanPhone.length === 11 ? cleanPhone : `0${cleanPhone.slice(-10)}`;
+        const formattedWithDash = `${formattedLocal.slice(0, 4)}-${formattedLocal.slice(4)}`;
+        const found = await tx.customer.findFirst({
+          where: {
+            id: cnicMatch ? { not: cnicMatch.id } : undefined,
+            OR: [
+              { phone: cleanPhone },
+              { phone: formattedLocal },
+              { phone: formattedWithDash },
+              { phone: `+92${cleanPhone.slice(-10)}` },
+            ],
+          },
+          select: {
+            id: true,
+            fullName: true,
+            membershipNo: true,
+            cnic: true,
+            phone: true,
+            email: true,
+            city: true,
+            registrationStatus: true,
+          },
+        });
+        if (found) {
+          phoneMatch = found;
+        }
+      }
+
+      // 3. Name matches (suggestion only - two different people can share a name)
+      if (rawName.length >= 2) {
+        const excludedIds = [cnicMatch?.id, phoneMatch?.id].filter(Boolean);
+        nameMatches = await tx.customer.findMany({
+          where: {
+            id: excludedIds.length > 0 ? { notIn: excludedIds } : undefined,
+            fullName: { equals: rawName, mode: 'insensitive' },
+          },
+          select: {
+            id: true,
+            fullName: true,
+            membershipNo: true,
+            cnic: true,
+            phone: true,
+            email: true,
+            city: true,
+            registrationStatus: true,
+          },
+          take: 3,
+        });
+      }
+
+      return {
+        cnicMatch,
+        phoneMatch,
+        nameMatches,
+      };
+    });
+  }
+
   async createMinimalBooking(dto: CreateMinimalBookingDto, session: any) {
+    if (session.role === 'sub_admin') {
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Send a booking request instead',
+      });
+    }
+
     const isSuper = session.role === 'super_admin';
     const hasBox1 = Boolean(
       session.permissions?.can_book &&
@@ -661,6 +767,13 @@ export class CustomersService {
     }
 
     const plot = await this.getPlotWithScopeCheck(dto.plotId, session, dto.reservationId);
+
+    if (plot.lockReason === 'booking_request_pending') {
+      throw new ConflictException({
+        error: 'BOOKING_REQUEST_PENDING',
+        message: 'Booking request pending for this plot',
+      });
+    }
 
     let effectivePrice = Number(plot.price);
     const canSetPrice =
@@ -693,21 +806,12 @@ export class CustomersService {
       });
     }
 
-    const cnicRegex = /^\d{5}-\d{7}-\d{1}$/;
-    if (!cnicRegex.test(dto.cnic.trim())) {
+    const cleanCnic = dto.cnic ? dto.cnic.replace(/\D/g, '') : null;
+    if (cleanCnic && cleanCnic.length !== 13) {
       throw new BadRequestException({
         error: 'INVALID_CNIC',
-        message: 'CNIC must be exactly 13 digits in 00000-0000000-0 format.',
+        message: 'CNIC must be exactly 13 digits.',
       });
-    }
-    if (dto.nokCnic && dto.nokCnic.trim()) {
-      const nokCnicRegex = /^\d{5}-\d{7}-\d{1}$/;
-      if (!nokCnicRegex.test(dto.nokCnic.trim())) {
-        throw new BadRequestException({
-          error: 'INVALID_NOK_CNIC',
-          message: 'Next of Kin CNIC must be exactly 13 digits in 00000-0000000-0 format.',
-        });
-      }
     }
 
     const now = new Date();
@@ -715,13 +819,14 @@ export class CustomersService {
     const bookingId = `book-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
-      // 1. Resolve Customer (Picker ID -> CNIC match -> Single Name match -> Refuse if multiple -> Create minimal if new)
-      const normalizedCnic = dto.cnic.trim();
+      // 1. Resolve Customer (Explicit customerId / matchedCustomerId -> CNIC match -> Create minimal if new. Name match is NEVER auto-attached!)
+      const targetCustomerId = dto.customerId || dto.matchedCustomerId;
       const trimmedName = dto.customerName.trim();
       let customer: any = null;
-      if (dto.customerId) {
+
+      if (targetCustomerId) {
         customer = await tx.customer.findUnique({
-          where: { id: dto.customerId },
+          where: { id: targetCustomerId },
         });
         if (!customer) {
           throw new NotFoundException({
@@ -729,55 +834,51 @@ export class CustomersService {
             message: 'Customer not found.',
           });
         }
-      } else if (dto.cnic) {
+      } else if (cleanCnic) {
+        const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
         customer = await tx.customer.findFirst({
-          where: { cnic: { equals: normalizedCnic, mode: 'insensitive' } },
+          where: {
+            OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
+          },
         });
       }
 
-      if (!customer && trimmedName) {
-        const matchingByName = await tx.customer.findMany({
-          where: { fullName: { equals: trimmedName, mode: 'insensitive' } },
-        });
-        if (matchingByName.length === 1) {
-          customer = matchingByName[0];
-        } else if (matchingByName.length > 1) {
-          throw new BadRequestException({
-            error: 'MULTIPLE_MEMBERS_MATCH_NAME',
-            message: `Multiple members found with the name "${trimmedName}". Please select the specific member from the member list.`,
-          });
-        }
-      }
+      // REMOVED: Auto-matching by name. Two different people can share a name.
+      // Name matches only attach when the admin explicitly provides matchedCustomerId / customerId.
 
       if (customer) {
         const updateData: any = {
           city: dto.city.trim() || customer.city,
           mailingAddress: customer.mailingAddress || dto.city.trim() || undefined,
         };
-        if (dto.nokCnic && dto.nokCnic.trim()) {
-          updateData.nokCnic = dto.nokCnic.trim();
+        if (!customer.phone && dto.phone) {
+          updateData.phone = dto.phone.trim();
+        }
+        if (!customer.email && dto.email) {
+          updateData.email = dto.email.trim();
+        }
+        if (!customer.cnic && cleanCnic) {
+          updateData.cnic = cleanCnic;
         }
         customer = await tx.customer.update({
           where: { id: customer.id },
           data: updateData,
         });
       } else {
-        const createData: any = {
-          id: customerId,
-          fullName: trimmedName,
-          cnic: normalizedCnic,
-          city: dto.city.trim(),
-          mailingAddress: dto.city.trim(),
-          registrationStatus: 'minimal',
-          credentialsPending: true,
-          accountStatus: 'active',
-          termsAccepted: false,
-        };
-        if (dto.nokCnic && dto.nokCnic.trim()) {
-          createData.nokCnic = dto.nokCnic.trim();
-        }
         customer = await tx.customer.create({
-          data: createData,
+          data: {
+            id: customerId,
+            fullName: trimmedName,
+            cnic: cleanCnic,
+            phone: dto.phone.trim(),
+            email: dto.email?.trim() || null,
+            city: dto.city.trim(),
+            mailingAddress: dto.city.trim(),
+            registrationStatus: 'minimal',
+            credentialsPending: true,
+            accountStatus: 'active',
+            termsAccepted: false,
+          },
         });
       }
 
@@ -812,6 +913,7 @@ export class CustomersService {
           status: 'active',
           registrationStatus: customer.registrationStatus || 'minimal',
           bookingDate: now,
+          paymentReference: dto.paymentReference ? dto.paymentReference.trim() : null,
           createdByAdminId: session.adminId || session.username,
         },
       });
