@@ -155,6 +155,7 @@ model Plot {
   lockReason       String?
   reservations     Reservation[]
   bookings         Booking[]
+  bookingRequests  BookingRequest[]
   statusHistory    PlotStatusHistory[]
   version          Int           @default(0) // optimistic concurrency guard
 
@@ -192,9 +193,11 @@ model AdminUser {
   permissions         Json // { can_reserve, can_book, can_create_customer, can_edit_content, can_verify_receipts, can_view_customers }
   failedLoginAttempts Int               @default(0)
   lockedUntil         DateTime?
-  assignments         BlockAssignment[]
-  createdDate         DateTime          @default(now())
-  lastLogin           DateTime?
+  assignments              BlockAssignment[]
+  requestedBookingRequests BookingRequest[]  @relation("RequestedBookingRequests")
+  decidedBookingRequests   BookingRequest[]  @relation("DecidedBookingRequests")
+  createdDate              DateTime          @default(now())
+  lastLogin                DateTime?
 }
 
 model BlockAssignment {
@@ -214,7 +217,7 @@ model Customer {
   registrationStatus  RegistrationStatus  @default(minimal)
   fullName            String
   fatherOrHusbandName String?
-  cnic                String
+  cnic                String?
   city                String?
   email               String?
   phone               String?
@@ -233,6 +236,7 @@ model Customer {
   lastLogin           DateTime?
   plots               Plot[]
   bookings            Booking[]
+  bookingRequests     BookingRequest[]
   reservations        Reservation[]
   documents           CustomerDocument[]
   societyDocuments    SocietyDocument[]
@@ -260,6 +264,7 @@ model Reservation {
   plot                  Plot              @relation(fields: [plotId], references: [id])
   customerName          String
   customerPhone         String
+  customerCity          String?
   customerEmail         String?
   tokenFee              Decimal           @db.Decimal(12, 2)
   validUntil            DateTime
@@ -292,6 +297,7 @@ model Booking {
   bookingDate         DateTime           @default(now())
   confirmationDate    DateTime?
   paperInstallmentRef String?
+  paymentReference    String?
   installmentPlan     Json? // { totalPayment, downpayment, planYears, paidAfterEveryMonths, numberOfInstallments }
   createdByAdminId    String
   payments            PaymentRecord[]
@@ -500,3 +506,37 @@ model Inquiry {
   consent   Boolean
   createdAt DateTime @default(now())
 }
+
+// ── 11. Sub-Admin Booking Requests ──
+model BookingRequest {
+  id                  String     @id @default(uuid())
+  plotId              String
+  plot                Plot       @relation(fields: [plotId], references: [id])
+  blockId             String
+  requestedByAdminId  String
+  requestedByAdmin    AdminUser  @relation("RequestedBookingRequests", fields: [requestedByAdminId], references: [id])
+  applicantName       String
+  city                String
+  phone               String
+  cnic                String?
+  email               String?
+  paymentReference    String
+  price               Decimal    @db.Decimal(14, 2)
+  matchedCustomerId   String?
+  matchedCustomer     Customer?  @relation(fields: [matchedCustomerId], references: [id])
+  sourceReservationId String?
+  previousPlotStatus  PlotStatus @default(available)
+  status              String     @default("pending") // pending | approved | rejected | cancelled
+  rejectionReason     String?
+  decidedByAdminId    String?
+  decidedByAdmin      AdminUser? @relation("DecidedBookingRequests", fields: [decidedByAdminId], references: [id])
+  decidedAt           DateTime?
+  bookingId           String?
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+
+  @@index([plotId])
+  @@index([requestedByAdminId, status])
+  @@index([status, createdAt])
+}
+
