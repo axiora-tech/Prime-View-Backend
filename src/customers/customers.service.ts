@@ -841,6 +841,21 @@ export class CustomersService {
             message: 'Customer not found.',
           });
         }
+        if (cleanCnic) {
+          const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
+          const cnicOwner = await tx.customer.findFirst({
+            where: {
+              id: { not: targetCustomerId },
+              OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
+            },
+          });
+          if (cnicOwner) {
+            throw new ConflictException({
+              error: 'DUPLICATE_CNIC',
+              message: `This CNIC belongs to ${cnicOwner.fullName} (${cnicOwner.membershipNo || 'No membership #'}).`,
+            });
+          }
+        }
       } else if (cleanCnic) {
         const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
         customer = await tx.customer.findFirst({
@@ -1085,44 +1100,83 @@ export class CustomersService {
       }
     }
 
-    if (dto.cnic) {
-      const cnicRegex = /^\d{5}-\d{7}-\d{1}$/;
-      if (!cnicRegex.test(dto.cnic)) {
-        throw new BadRequestException({
-          error: 'INVALID_CNIC',
-          message: 'Customer CNIC must be exactly 13 digits in 00000-0000000-0 format.',
-        });
-      }
+    const cleanCnic = dto.cnic
+      ? dto.cnic.replace(/\D/g, '')
+      : (customer.cnic ? customer.cnic.replace(/\D/g, '') : null);
+
+    if (cleanCnic && cleanCnic.length !== 13) {
+      throw new BadRequestException({
+        error: 'INVALID_CNIC',
+        message: 'Customer CNIC must be exactly 13 digits.',
+      });
     }
 
     if (dto.nokCnic) {
       const isUnchanged = Boolean(customer.nokCnic && dto.nokCnic.trim() === customer.nokCnic.trim());
       if (!isUnchanged) {
-        const cnicRegex = /^\d{5}-\d{7}-\d{1}$/;
-        if (!cnicRegex.test(dto.nokCnic)) {
+        const cleanNokCnic = dto.nokCnic.replace(/\D/g, '');
+        if (cleanNokCnic.length !== 13) {
           throw new BadRequestException({
             error: 'INVALID_CNIC',
-            message: 'Nominee CNIC must be exactly 13 digits in 00000-0000000-0 format.',
+            message: 'Nominee CNIC must be exactly 13 digits.',
           });
         }
       }
     }
 
-    const targetMembershipNo = dto.membershipNo.trim();
-    const dupMem = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.customer.findFirst({
-        where: {
-          membershipNo: { equals: targetMembershipNo, mode: 'insensitive' },
-          id: { not: customer.id },
+    let existingMemberWithCnic: any = null;
+    if (cleanCnic) {
+      const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
+      existingMemberWithCnic = await this.prisma.withScopedSession(session, async (tx) => {
+        return tx.customer.findFirst({
+          where: {
+            id: { not: customer.id },
+            OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
+          },
+        });
+      });
+    }
+
+    const isMergeConfirmed = Boolean(
+      dto.confirmMerge ||
+      (dto.linkToCustomerId && existingMemberWithCnic && dto.linkToCustomerId === existingMemberWithCnic.id)
+    );
+
+    if (existingMemberWithCnic && !isMergeConfirmed) {
+      throw new ConflictException({
+        error: 'CNIC_EXISTS_DIFFERENT_MEMBER',
+        message: `This CNIC belongs to ${existingMemberWithCnic.fullName} (${existingMemberWithCnic.membershipNo || 'No membership #'}).`,
+        existingMember: {
+          id: existingMemberWithCnic.id,
+          fullName: existingMemberWithCnic.fullName,
+          membershipNo: existingMemberWithCnic.membershipNo,
+          phone: existingMemberWithCnic.phone,
+          email: existingMemberWithCnic.email,
+          city: existingMemberWithCnic.city,
         },
       });
-    });
+    }
 
-    if (dupMem) {
-      throw new BadRequestException({
-        error: 'MEMBERSHIP_EXISTS',
-        message: `Membership Number "${targetMembershipNo}" is already assigned to ${dupMem.fullName}.`,
+    const targetMembershipNo = isMergeConfirmed
+      ? (existingMemberWithCnic.membershipNo || dto.membershipNo.trim())
+      : dto.membershipNo.trim();
+
+    if (!isMergeConfirmed) {
+      const dupMem = await this.prisma.withScopedSession(session, async (tx) => {
+        return tx.customer.findFirst({
+          where: {
+            membershipNo: { equals: targetMembershipNo, mode: 'insensitive' },
+            id: { not: customer.id },
+          },
+        });
       });
+
+      if (dupMem) {
+        throw new BadRequestException({
+          error: 'MEMBERSHIP_EXISTS',
+          message: `Membership Number "${targetMembershipNo}" is already assigned to ${dupMem.fullName}.`,
+        });
+      }
     }
 
     const booking = dto.plotId
@@ -1140,14 +1194,21 @@ export class CustomersService {
 
     const plot = booking.plot;
     const now = new Date();
-    if (!dto.portalPassword || dto.portalPassword.trim().length === 0) {
-      throw new BadRequestException({
-        error: 'PASSWORD_REQUIRED',
-        message: 'Portal password is required to complete member registration.',
-      });
+    let passwordHash = '';
+    let initialPassword = '';
+    if (isMergeConfirmed && existingMemberWithCnic.passwordHash) {
+      passwordHash = existingMemberWithCnic.passwordHash;
+      initialPassword = '[Existing Member Password Retained]';
+    } else {
+      if (!dto.portalPassword || dto.portalPassword.trim().length === 0) {
+        throw new BadRequestException({
+          error: 'PASSWORD_REQUIRED',
+          message: 'Portal password is required to complete member registration.',
+        });
+      }
+      initialPassword = dto.portalPassword.trim();
+      passwordHash = await bcrypt.hash(initialPassword, 10);
     }
-    const initialPassword = dto.portalPassword.trim();
-    const passwordHash = await bcrypt.hash(initialPassword, 10);
 
     let effectivePrice = Number(plot.price);
     const canSetPrice =
@@ -1224,30 +1285,156 @@ export class CustomersService {
         schedule,
       } = this.computeInstallmentPlan(effectivePrice, dto.installmentPlan, pType, bookingDate);
 
-      // 1. Update Customer
-      const customerUpdateData: any = {
-        membershipNo: targetMembershipNo,
-        fatherOrHusbandName: dto.fatherOrHusbandName.trim(),
-        phone: dto.phone.trim(),
-        email: dto.email.trim(),
-        mailingAddress: dto.mailingAddress.trim(),
-        nokName: dto.nokName.trim(),
-        nokCnic: dto.nokCnic.trim(),
-        registrationStatus: 'complete',
-        credentialsPending: false,
-        passwordHash,
-      };
-      if (dto.city) {
-        customerUpdateData.city = dto.city.trim();
-      }
-      if (dto.cnic) {
-        customerUpdateData.cnic = dto.cnic.trim();
-      }
+      // 1. Resolve & Update Customer (Merge into existing member if confirmed, or update current minimal customer)
+      let effectiveCustomer: any = null;
 
-      const updatedCustomer = await tx.customer.update({
-        where: { id: customer.id },
-        data: customerUpdateData,
-      });
+      if (isMergeConfirmed) {
+        // Point 4: Merge Plan
+        // a. Check minimal customer has no other bookings
+        const otherBookingsCount = await tx.booking.count({
+          where: {
+            customerId: customer.id,
+            id: { not: booking.id },
+          },
+        });
+        if (otherBookingsCount > 0) {
+          throw new ConflictException({
+            error: 'CANNOT_MERGE_HAS_OTHER_BOOKINGS',
+            message: `Cannot merge minimal customer: member has ${otherBookingsCount} other booking(s).`,
+          });
+        }
+
+        // b. Check minimal customer has no other payment records
+        const otherPaymentsCount = await tx.paymentRecord.count({
+          where: {
+            booking: { customerId: customer.id, id: { not: booking.id } },
+          },
+        });
+        if (otherPaymentsCount > 0) {
+          throw new ConflictException({
+            error: 'CANNOT_MERGE_HAS_OTHER_PAYMENTS',
+            message: 'Cannot merge minimal customer: member has payment records associated with other files.',
+          });
+        }
+
+        // c. Check minimal customer has no other documents
+        const otherDocsCount = await tx.customerDocument.count({
+          where: {
+            customerId: customer.id,
+            bookingId: { not: booking.id },
+          },
+        });
+        if (otherDocsCount > 0) {
+          throw new ConflictException({
+            error: 'CANNOT_MERGE_HAS_OTHER_DOCUMENTS',
+            message: 'Cannot merge minimal customer: member has independent documents on file.',
+          });
+        }
+
+        // d. Move existing documents for this booking to existing member
+        await tx.customerDocument.updateMany({
+          where: { customerId: customer.id, bookingId: booking.id },
+          data: { customerId: existingMemberWithCnic.id },
+        });
+
+        // e. Move the Booking and plot currentOwnerId to existing member
+        await tx.booking.update({
+          where: { id: booking.id },
+          data: { customerId: existingMemberWithCnic.id },
+        });
+
+        await tx.plot.update({
+          where: { id: plot.id },
+          data: { currentOwnerId: existingMemberWithCnic.id },
+        });
+        plot.currentOwnerId = existingMemberWithCnic.id;
+
+        // f. Copy over missing details
+        const copyData: any = {};
+        if (!existingMemberWithCnic.fatherOrHusbandName && dto.fatherOrHusbandName) {
+          copyData.fatherOrHusbandName = dto.fatherOrHusbandName.trim();
+        }
+        if (!existingMemberWithCnic.phone && dto.phone) {
+          copyData.phone = dto.phone.trim();
+        }
+        if (!existingMemberWithCnic.email && dto.email) {
+          copyData.email = dto.email.trim();
+        }
+        if (!existingMemberWithCnic.city && (dto.city || customer.city)) {
+          copyData.city = (dto.city || customer.city).trim();
+        }
+        if (!existingMemberWithCnic.mailingAddress && (dto.mailingAddress || customer.mailingAddress)) {
+          copyData.mailingAddress = (dto.mailingAddress || customer.mailingAddress).trim();
+        }
+        if (!existingMemberWithCnic.nokName && dto.nokName) {
+          copyData.nokName = dto.nokName.trim();
+        }
+        if (!existingMemberWithCnic.nokCnic && dto.nokCnic) {
+          copyData.nokCnic = dto.nokCnic.replace(/\D/g, '');
+        }
+        if (!existingMemberWithCnic.cnic || existingMemberWithCnic.cnic.includes('-')) {
+          copyData.cnic = cleanCnic;
+        }
+
+        if (Object.keys(copyData).length > 0) {
+          effectiveCustomer = await tx.customer.update({
+            where: { id: existingMemberWithCnic.id },
+            data: copyData,
+          });
+        } else {
+          effectiveCustomer = existingMemberWithCnic;
+        }
+
+        // g. Delete the now-empty minimal customer
+        await tx.customer.delete({
+          where: { id: customer.id },
+        });
+
+        // h. Write AuditEntry with both customer IDs
+        await tx.auditEntry.create({
+          data: {
+            actorId: session.adminId || session.username,
+            actorName: session.fullName || session.username,
+            actorRole: session.role,
+            action: 'CUSTOMER_MERGED',
+            entityType: 'customer',
+            entityId: existingMemberWithCnic.id,
+            details: `Merged minimal customer ${customer.id} (${customer.fullName}) into existing member ${existingMemberWithCnic.id} (${existingMemberWithCnic.membershipNo || existingMemberWithCnic.fullName}) during full registration for Plot ${plot.plotNumber}`,
+            newValue: {
+              sourceCustomerId: customer.id,
+              sourceCustomerName: customer.fullName,
+              targetCustomerId: existingMemberWithCnic.id,
+              targetCustomerName: existingMemberWithCnic.fullName,
+              targetMembershipNo: existingMemberWithCnic.membershipNo,
+              plotId: plot.id,
+              plotNumber: plot.plotNumber,
+              bookingId: booking.id,
+            },
+          },
+        });
+      } else {
+        const customerUpdateData: any = {
+          membershipNo: targetMembershipNo,
+          fatherOrHusbandName: dto.fatherOrHusbandName.trim(),
+          phone: dto.phone.trim(),
+          email: dto.email.trim(),
+          mailingAddress: dto.mailingAddress.trim(),
+          nokName: dto.nokName.trim(),
+          nokCnic: dto.nokCnic.replace(/\D/g, ''),
+          registrationStatus: 'complete',
+          credentialsPending: false,
+          passwordHash,
+          cnic: cleanCnic || undefined,
+        };
+        if (dto.city) {
+          customerUpdateData.city = dto.city.trim();
+        }
+
+        effectiveCustomer = await tx.customer.update({
+          where: { id: customer.id },
+          data: customerUpdateData,
+        });
+      }
 
       // Check if booking already has any monthly, bi-annual, or possession rows:
       const existingInstallmentRows = await tx.paymentRecord.findMany({
@@ -1324,7 +1511,7 @@ export class CustomersService {
             changedBy: session.adminId || session.username || 'system',
             source: 'allot',
             plotData: {
-              currentOwnerId: customer.id,
+              currentOwnerId: effectiveCustomer.id,
               lockedBy: null,
               lockedByName: null,
               lockedAt: null,
@@ -1332,7 +1519,7 @@ export class CustomersService {
             },
           });
           plot.status = PlotStatus.allotted;
-          plot.currentOwnerId = customer.id;
+          plot.currentOwnerId = effectiveCustomer.id;
           plot.lockedBy = null;
           plot.lockedByName = null;
           plot.lockedAt = null;
@@ -1440,7 +1627,7 @@ export class CustomersService {
         where: { id: `doc-${booking.id}-agr` },
         create: {
           id: `doc-${booking.id}-agr`,
-          customerId: customer.id,
+          customerId: effectiveCustomer.id,
           bookingId: booking.id,
           type: GeneratedDocType.booking_agreement,
           fileName: `Allotment_Agreement_${targetMembershipNo}_${plot.plotNumber}.pdf`,
@@ -1448,7 +1635,7 @@ export class CustomersService {
           fileSizeKb: 1420,
         },
         update: {
-          customerId: customer.id,
+          customerId: effectiveCustomer.id,
           fileName: `Allotment_Agreement_${targetMembershipNo}_${plot.plotNumber}.pdf`,
           fileUrl: `/documents/booking-agreement-${booking.id}.pdf`,
         },
@@ -1458,7 +1645,7 @@ export class CustomersService {
         where: { id: `doc-${booking.id}-sch` },
         create: {
           id: `doc-${booking.id}-sch`,
-          customerId: customer.id,
+          customerId: effectiveCustomer.id,
           bookingId: booking.id,
           type: GeneratedDocType.installment_schedule,
           fileName: `Installment_Schedule_${targetMembershipNo}_${plot.plotNumber}.pdf`,
@@ -1466,7 +1653,7 @@ export class CustomersService {
           fileSizeKb: 1420,
         },
         update: {
-          customerId: customer.id,
+          customerId: effectiveCustomer.id,
           fileName: `Installment_Schedule_${targetMembershipNo}_${plot.plotNumber}.pdf`,
           fileUrl: `/documents/installment-schedule-${booking.id}.pdf`,
         },
@@ -1478,7 +1665,7 @@ export class CustomersService {
           where: { id: `cdoc-${booking.id}-photo` },
           create: {
             id: `cdoc-${booking.id}-photo`,
-            customerId: customer.id,
+            customerId: effectiveCustomer.id,
             bookingId: booking.id,
             type: DocumentType.applicant_photo,
             fileName: 'applicant_photo.jpg',
@@ -1487,7 +1674,7 @@ export class CustomersService {
             uploadedById: session.adminId || session.username || 'system',
           },
           update: {
-            customerId: customer.id,
+            customerId: effectiveCustomer.id,
             fileUrl: dto.applicantPhotoUrl,
             uploadedById: session.adminId || session.username || 'system',
           },
@@ -1498,7 +1685,7 @@ export class CustomersService {
           where: { id: `cdoc-${booking.id}-cnic` },
           create: {
             id: `cdoc-${booking.id}-cnic`,
-            customerId: customer.id,
+            customerId: effectiveCustomer.id,
             bookingId: booking.id,
             type: DocumentType.cnic_copy,
             fileName: 'applicant_cnic.pdf',
@@ -1507,7 +1694,7 @@ export class CustomersService {
             uploadedById: session.adminId || session.username || 'system',
           },
           update: {
-            customerId: customer.id,
+            customerId: effectiveCustomer.id,
             fileUrl: dto.cnicCopyUrl,
             uploadedById: session.adminId || session.username || 'system',
           },
@@ -1533,30 +1720,30 @@ export class CustomersService {
           action: 'PLOT_BOOKED',
           entityType: 'booking',
           entityId: booking.id,
-          details: `Booking for Plot ${plot.plotNumber} registered with sale price PKR ${effectivePrice.toLocaleString()} for Member ${updatedCustomer.fullName} (${updatedCustomer.membershipNo})`,
+          details: `Booking for Plot ${plot.plotNumber} registered with sale price PKR ${effectivePrice.toLocaleString()} for Member ${effectiveCustomer.fullName} (${effectiveCustomer.membershipNo})`,
           newValue: {
             plotId: plot.id,
-            customerId: customer.id,
+            customerId: effectiveCustomer.id,
             bookingId: booking.id,
             paymentType: updatedBooking.paymentType,
             salePrice: effectivePrice,
             plotNumber: plot.plotNumber,
-            customerName: updatedCustomer.fullName,
-            membershipNo: updatedCustomer.membershipNo,
+            customerName: effectiveCustomer.fullName,
+            membershipNo: effectiveCustomer.membershipNo,
           },
         },
       });
 
-      return { customer: updatedCustomer, booking: updatedBooking, paymentRecords, documents: [agreementDoc, scheduleDoc] };
+      return { customer: effectiveCustomer, booking: updatedBooking, paymentRecords, documents: [agreementDoc, scheduleDoc] };
     });
 
     await this.realtime.broadcast('customers', 'CUSTOMER_UPDATED', {
-      customerId: customer.id,
+      customerId: result.customer.id,
       membershipNo: targetMembershipNo,
     });
     await this.realtime.broadcast(`block:${plot.blockId}`, 'BOOKING_CREATED', {
       bookingId: booking.id,
-      customerId: customer.id,
+      customerId: result.customer.id,
     });
 
     return {
@@ -1591,18 +1778,21 @@ export class CustomersService {
 
     const plot = await this.getPlotWithScopeCheck(dto.plotId, session, dto.reservationId);
 
-    const cnicRegex = /^\d{5}-\d{7}-\d{1}$/;
-    if (!cnicRegex.test(dto.cnic)) {
+    const cleanCnic = dto.cnic.replace(/\D/g, '');
+    if (cleanCnic.length !== 13) {
       throw new BadRequestException({
         error: 'INVALID_CNIC',
-        message: 'Customer CNIC must be exactly 13 digits in 00000-0000000-0 format.',
+        message: 'Customer CNIC must be exactly 13 digits.',
       });
     }
-    if (dto.nokCnic && !cnicRegex.test(dto.nokCnic)) {
-      throw new BadRequestException({
-        error: 'INVALID_CNIC',
-        message: 'Nominee CNIC must be exactly 13 digits in 00000-0000000-0 format.',
-      });
+    if (dto.nokCnic) {
+      const cleanNok = dto.nokCnic.replace(/\D/g, '');
+      if (cleanNok.length !== 13) {
+        throw new BadRequestException({
+          error: 'INVALID_CNIC',
+          message: 'Nominee CNIC must be exactly 13 digits.',
+        });
+      }
     }
 
     const phoneDigits = dto.phone.replace(/\D/g, '');
@@ -1626,10 +1816,12 @@ export class CustomersService {
           message: 'Customer not found.',
         });
       }
-    } else if (dto.cnic) {
-      const cleanCnic = dto.cnic.trim();
+    } else if (cleanCnic) {
+      const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
       existingCustomer = await this.prisma.customer.findFirst({
-        where: { cnic: cleanCnic },
+        where: {
+          OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
+        },
         include: { bookings: true },
       });
     }
@@ -1752,12 +1944,12 @@ export class CustomersService {
           membershipNo: targetMembershipNo,
           fullName: dto.fullName.trim(),
           fatherOrHusbandName: dto.fatherOrHusbandName.trim(),
-          cnic: dto.cnic.trim(),
+          cnic: cleanCnic,
           phone: dto.phone.trim(),
           email: dto.email.trim(),
           mailingAddress: dto.mailingAddress.trim(),
           nokName: dto.nokName.trim(),
-          nokCnic: dto.nokCnic.trim(),
+          nokCnic: dto.nokCnic ? dto.nokCnic.replace(/\D/g, '') : null,
           registrationStatus: 'complete',
           credentialsPending: false,
           passwordHash,
@@ -2601,18 +2793,45 @@ export class CustomersService {
       }
     }
 
-    const cnicRegex = /^\d{5}-\d{7}-\d{1}$/;
-    if (dto.cnic && !cnicRegex.test(dto.cnic)) {
-      throw new BadRequestException({
-        error: 'INVALID_CNIC',
-        message: 'Customer CNIC must be exactly 13 digits in 00000-0000000-0 format.',
-      });
+    let cleanCnic: string | undefined = undefined;
+    if (dto.cnic !== undefined) {
+      if (dto.cnic) {
+        cleanCnic = dto.cnic.replace(/\D/g, '');
+        if (cleanCnic.length !== 13) {
+          throw new BadRequestException({
+            error: 'INVALID_CNIC',
+            message: 'Customer CNIC must be exactly 13 digits.',
+          });
+        }
+        const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
+        const dup = await this.prisma.withScopedSession(session, async (tx) => {
+          return tx.customer.findFirst({
+            where: {
+              id: { not: id },
+              OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
+            },
+          });
+        });
+        if (dup) {
+          throw new BadRequestException({
+            error: 'DUPLICATE_CNIC',
+            message: `This CNIC belongs to ${dup.fullName} (${dup.membershipNo || 'No membership #'}).`,
+          });
+        }
+      }
     }
-    if (dto.nokCnic && !cnicRegex.test(dto.nokCnic)) {
-      throw new BadRequestException({
-        error: 'INVALID_CNIC',
-        message: 'Nominee CNIC must be exactly 13 digits in 00000-0000000-0 format.',
-      });
+
+    let cleanNokCnic: string | undefined = undefined;
+    if (dto.nokCnic !== undefined) {
+      if (dto.nokCnic) {
+        cleanNokCnic = dto.nokCnic.replace(/\D/g, '');
+        if (cleanNokCnic.length !== 13) {
+          throw new BadRequestException({
+            error: 'INVALID_CNIC',
+            message: 'Nominee CNIC must be exactly 13 digits.',
+          });
+        }
+      }
     }
 
     const updated = await this.prisma.withScopedSession(session, async (tx) => {
@@ -2625,8 +2844,8 @@ export class CustomersService {
           city: dto.city !== undefined ? dto.city.trim() : undefined,
           fatherOrHusbandName: dto.fatherOrHusbandName !== undefined ? dto.fatherOrHusbandName.trim() : undefined,
           nokName: dto.nokName !== undefined ? dto.nokName.trim() : undefined,
-          nokCnic: dto.nokCnic !== undefined ? dto.nokCnic.trim() : undefined,
-          cnic: dto.cnic !== undefined ? dto.cnic.trim() : undefined,
+          nokCnic: cleanNokCnic !== undefined ? cleanNokCnic : undefined,
+          cnic: cleanCnic !== undefined ? cleanCnic : undefined,
         },
       });
 

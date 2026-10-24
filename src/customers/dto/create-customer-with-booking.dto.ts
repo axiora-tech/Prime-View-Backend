@@ -29,8 +29,8 @@ export class CreateCustomerWithBookingDto {
 
   @IsString()
   @IsNotEmpty()
-  @Matches(/^\d{5}-\d{7}-\d{1}$/, {
-    message: 'CNIC must be exactly 13 digits in 00000-0000000-0 format.',
+  @Matches(/^(?:\d{13}|\d{5}-\d{7}-\d{1})$/, {
+    message: 'Customer CNIC must be 13 digits (e.g. 12345-1234567-1 or 1234512345671).',
   })
   cnic: string;
 
@@ -55,8 +55,8 @@ export class CreateCustomerWithBookingDto {
 
   @IsString()
   @IsNotEmpty()
-  @Matches(/^\d{5}-\d{7}-\d{1}$/, {
-    message: 'Nominee CNIC must be exactly 13 digits in 00000-0000000-0 format.',
+  @Matches(/^(?:\d{13}|\d{5}-\d{7}-\d{1})$/, {
+    message: 'Nominee CNIC must be 13 digits (e.g. 12345-1234567-1 or 1234512345671).',
   })
   nokCnic: string;
 
