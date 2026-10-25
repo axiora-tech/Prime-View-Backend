@@ -22,6 +22,7 @@ import { SubmitReceiptDto } from './dto/submit-receipt.dto';
 import { VerifyReceiptDto } from './dto/verify-receipt.dto';
 import { RejectReceiptDto } from './dto/reject-receipt.dto';
 import { CancelReceiptDto } from './dto/cancel-receipt.dto';
+import { RecordManualPaymentDto } from './dto/record-manual-payment.dto';
 import { Public } from '../auth/decorators/public.decorator';
 import { Throttle } from '@nestjs/throttler';
 
@@ -37,6 +38,15 @@ export class ReceiptsController {
     @CurrentSession() session: any,
   ) {
     return this.receiptsService.submitPaymentReceipt(dto, session);
+  }
+
+  @Post('manual-payment')
+  @HttpCode(HttpStatus.CREATED)
+  async recordManualPayment(
+    @Body() dto: RecordManualPaymentDto,
+    @CurrentSession() session: any,
+  ) {
+    return this.receiptsService.recordManualPayment(dto, session);
   }
 
   @Get()
@@ -74,9 +84,10 @@ export class ReceiptsController {
     @Query('plotId') plotId: string,
     @Query('bookingId') bookingId: string,
     @Query('amount') amount: string,
+    @Query('customerId') customerId: string,
     @CurrentSession() session: any,
   ) {
-    return this.receiptsService.getBalloonPreview(bookingId, plotId, amount, session);
+    return this.receiptsService.getBalloonPreview(bookingId, plotId, amount, session, customerId);
   }
 
   @Get(':id/file')
