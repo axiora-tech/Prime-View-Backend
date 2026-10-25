@@ -5,7 +5,6 @@
   "main": "index.js",
   "scripts": {
     "build": "nest build",
-    "lint": "tsc --noEmit",
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
     "start:prod": "node dist/main.js",
