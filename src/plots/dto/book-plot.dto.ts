@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsOptional, IsEnum, ValidateNested, IsNumber, Matches } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsEnum, ValidateNested, IsNumber, Matches, Min, Max } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class CustomerInfoDto {
@@ -69,6 +69,21 @@ export class InstallmentPlanDto {
   @IsNumber()
   years?: number;
 
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(10, { message: 'Down payment must be at least 10%.' })
+  @Max(92, { message: 'Down payment cannot exceed 92%.' })
+  downPaymentPercent?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0, { message: 'Bi-annual percentage cannot be negative.' })
+  @Max(82, { message: 'Bi-annual percentage cannot exceed 82%.' })
+  biannualPercent?: number;
+
+  // Legacy / computed fields ignored on v2 (recomputed on server)
   @IsOptional()
   @Type(() => Number)
   @IsNumber()

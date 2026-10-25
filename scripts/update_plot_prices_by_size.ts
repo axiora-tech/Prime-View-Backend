@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { PrismaService, ScopedSession } from '../src/prisma/prisma.service';
-import { generateFixedSchedule } from '../src/common/schedule-calculator';
+import { generateSchedule } from '../src/common/schedule-calculator';
 import { FeeType, PaymentStatus } from '@prisma/client';
 
 const TARGET_PRICES: Record<string, number> = {
@@ -136,13 +136,18 @@ async function main() {
           // Rebuild unpaid schedule
           const rawPlan = b.installmentPlan as any;
           const planYears = Number(rawPlan?.planYears || rawPlan?.years || 1);
+          const isV2 = rawPlan?.scheduleVersion === 2;
           const bookingDate = b.bookingDate || new Date();
 
-          const schedule = generateFixedSchedule({
+          const scheduleRes = generateSchedule({
             plotPriceRupees: newPlotPrice,
             planYears,
+            downPaymentBp: isV2 ? rawPlan.downPaymentBp : undefined,
+            biannualBp: isV2 ? rawPlan.biannualBp : undefined,
             bookingDate,
+            scheduleVersion: isV2 ? 2 : 1,
           });
+          const schedule = scheduleRes.rows;
 
           // Delete only unpaid plot bills
           await tx.paymentRecord.deleteMany({
@@ -175,19 +180,26 @@ async function main() {
 
           await tx.paymentRecord.createMany({ data: billsToCreate });
 
-          const totalRows = planYears * 12;
-          const biannualCount = planYears * 2;
-          const monthlyCount = totalRows - 1 - biannualCount - 1;
-
-          const updatedInstallmentPlan = {
-            ...rawPlan,
-            planYears,
-            totalPayment: newPlotPrice,
-            downpayment: schedule[0].amount,
-            monthlyInstallmentCount: monthlyCount,
-            biannualInstallmentCount: biannualCount,
-            numberOfInstallments: monthlyCount + biannualCount,
-          };
+          const updatedInstallmentPlan = isV2
+            ? {
+                ...rawPlan,
+                planYears,
+                totalPayment: newPlotPrice,
+                downpayment: schedule[0].amount,
+                rowCount: scheduleRes.rowCount,
+                monthlyInstallmentCount: scheduleRes.monthlyInstallmentCount,
+                biannualInstallmentCount: scheduleRes.biannualInstallmentCount,
+                numberOfInstallments: scheduleRes.numberOfInstallments,
+              }
+            : {
+                ...rawPlan,
+                planYears,
+                totalPayment: newPlotPrice,
+                downpayment: schedule[0].amount,
+                monthlyInstallmentCount: scheduleRes.monthlyInstallmentCount,
+                biannualInstallmentCount: scheduleRes.biannualInstallmentCount,
+                numberOfInstallments: scheduleRes.numberOfInstallments,
+              };
 
           await tx.booking.update({
             where: { id: b.id },

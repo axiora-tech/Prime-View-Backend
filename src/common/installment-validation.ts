@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 
 export interface ValidatedBasisPoints {
   downBp: number;
@@ -84,3 +84,29 @@ export function validateInstallmentParams(options: ValidateInstallmentOptions): 
     monthlyBp,
   };
 }
+
+export function assertAuthorizedForCustomPercentages(
+  session: any,
+  downPaymentPercent?: number,
+  biannualPercent?: number,
+): void {
+  if (!session) return;
+  const isSuperAdmin = session.role === 'super_admin';
+  const hasCustomDown =
+    downPaymentPercent !== undefined &&
+    downPaymentPercent !== null &&
+    Number(downPaymentPercent) !== 25;
+  const hasCustomBi =
+    biannualPercent !== undefined &&
+    biannualPercent !== null &&
+    Number(biannualPercent) !== 28.8;
+
+  if (!isSuperAdmin && (hasCustomDown || hasCustomBi)) {
+    throw new ForbiddenException({
+      error: 'CUSTOM_PERCENTAGES_SUPER_ADMIN_ONLY',
+      message:
+        'Only Super Admin can customize installment percentages. Sub-admins must use the standard 25% down payment and 28.8% bi-annual rates.',
+    });
+  }
+}
+

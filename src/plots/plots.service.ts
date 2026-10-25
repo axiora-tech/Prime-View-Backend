@@ -17,8 +17,8 @@ import { AcquireLockDto } from './dto/acquire-lock.dto';
 import { GeneratedDocType, PaymentType, FeeType, PaymentStatus, ReservationStatus, PlotStatus, Prisma } from '@prisma/client';
 
 import { attachDisplayStatus } from './display-status';
-import { calculateInstallmentDueDates } from '../common/installment-dates';
-import { generateFixedSchedule } from '../common/schedule-calculator';
+import { generateSchedule } from '../common/schedule-calculator';
+import { assertAuthorizedForCustomPercentages } from '../common/installment-validation';
 
 @Injectable()
 export class PlotsService {
@@ -952,33 +952,43 @@ export class PlotsService {
 
       if (pType === PaymentType.installment) {
         const plan = dto.installmentPlan;
+        assertAuthorizedForCustomPercentages(session, plan?.downPaymentPercent, plan?.biannualPercent);
+
         const rawYears = plan?.planYears ?? plan?.years ?? (plan as any)?.totalYears ?? (dto as any)?.planYears ?? 1;
         const planYears = Number(rawYears);
 
-        if (![1, 2, 3, 4, 5].includes(planYears)) {
-          throw new BadRequestException({
-            error: 'INVALID_PLAN_YEARS',
-            message: 'Plan length must be 1, 2, 3, 4, or 5 years.',
-          });
-        }
+        const downPaymentPercent = plan?.downPaymentPercent ?? 25;
+        const biannualPercent = plan?.biannualPercent ?? 28.8;
 
-        schedule = generateFixedSchedule({
+        const scheduleResult = generateSchedule({
           plotPriceRupees: plotPriceNum,
           planYears,
+          downPaymentPercent,
+          biannualPercent,
           bookingDate: now,
+          scheduleVersion: 2,
         });
 
-        const totalRows = planYears * 12;
-        const biannualCount = planYears * 2;
-        const monthlyCount = totalRows - 1 - biannualCount - 1;
+        schedule = scheduleResult.rows;
+
+        const downBp = Math.round(downPaymentPercent * 100);
+        const biBp = Math.round(biannualPercent * 100);
+        const possBp = 800;
+        const monthlyBp = 10000 - downBp - biBp - possBp;
 
         installmentPlanData = {
+          scheduleVersion: 2,
           planYears,
           totalPayment: plotPriceNum,
+          downPaymentBp: downBp,
+          biannualBp: biBp,
+          possessionBp: possBp,
+          monthlyBp,
           downpayment: schedule[0].amount,
-          monthlyInstallmentCount: monthlyCount,
-          biannualInstallmentCount: biannualCount,
-          numberOfInstallments: monthlyCount + biannualCount,
+          rowCount: scheduleResult.rowCount,
+          monthlyInstallmentCount: scheduleResult.monthlyInstallmentCount,
+          biannualInstallmentCount: scheduleResult.biannualInstallmentCount,
+          numberOfInstallments: scheduleResult.numberOfInstallments,
         };
       }
 
@@ -1354,36 +1364,51 @@ export class PlotsService {
           const plan = booking.installmentPlan as any;
           const planYears = Number(plan.planYears || plan.years || 1);
 
+          const isV2 = plan.scheduleVersion === 2;
+
           let schedule: any[] = [];
           let downpayment = 0;
+          let scheduleRes: any = null;
+
           if (booking.paymentType === PaymentType.installment) {
-            schedule = generateFixedSchedule({
+            scheduleRes = generateSchedule({
               plotPriceRupees: newPrice,
               planYears,
+              downPaymentBp: isV2 ? plan.downPaymentBp : undefined,
+              biannualBp: isV2 ? plan.biannualBp : undefined,
               bookingDate: booking.bookingDate || new Date(),
+              scheduleVersion: isV2 ? 2 : 1,
             });
+            schedule = scheduleRes.rows;
             const downpaymentRow = schedule.find((s) => s.feeType === FeeType.plot_downpayment);
             downpayment = downpaymentRow ? downpaymentRow.amount : (schedule[0]?.amount || 0);
           } else {
             downpayment = newPrice;
           }
 
-          const totalRows = planYears * 12;
-          const biannualCount = planYears * 2;
-          const monthlyCount = totalRows - 1 - biannualCount - 1;
-          const numberOfInstallments = monthlyCount + biannualCount;
+          const updatedPlan = isV2
+            ? {
+                ...plan,
+                totalPayment: newPrice,
+                downpayment,
+                rowCount: scheduleRes.rowCount,
+                monthlyInstallmentCount: scheduleRes.monthlyInstallmentCount,
+                biannualInstallmentCount: scheduleRes.biannualInstallmentCount,
+                numberOfInstallments: scheduleRes.numberOfInstallments,
+              }
+            : {
+                ...plan,
+                totalPayment: newPrice,
+                downpayment,
+                monthlyInstallmentCount: scheduleRes.monthlyInstallmentCount,
+                biannualInstallmentCount: scheduleRes.biannualInstallmentCount,
+                numberOfInstallments: scheduleRes.numberOfInstallments,
+              };
 
           await tx.booking.update({
             where: { id: booking.id },
             data: {
-              installmentPlan: {
-                ...plan,
-                totalPayment: newPrice,
-                downpayment,
-                monthlyInstallmentCount: monthlyCount,
-                biannualInstallmentCount: biannualCount,
-                numberOfInstallments,
-              },
+              installmentPlan: updatedPlan,
             },
           });
 
@@ -1405,11 +1430,14 @@ export class PlotsService {
 
             if (booking.paymentType === PaymentType.installment) {
               if (schedule.length === 0) {
-                schedule = generateFixedSchedule({
+                schedule = generateSchedule({
                   plotPriceRupees: newPrice,
                   planYears,
+                  downPaymentBp: isV2 ? plan.downPaymentBp : undefined,
+                  biannualBp: isV2 ? plan.biannualBp : undefined,
                   bookingDate: booking.bookingDate || new Date(),
-                });
+                  scheduleVersion: isV2 ? 2 : 1,
+                }).rows;
               }
 
               // Check if downpayment was already paid

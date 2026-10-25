@@ -30,8 +30,8 @@ import { UploadCustomerDocumentDto } from './dto/customer-document.dto';
 import { UpdateCustomerProfileDto } from './dto/update-customer-profile.dto';
 import { ChangeCustomerPasswordDto } from './dto/change-customer-password.dto';
 import { updatePlotStatus, maybeAllotIfFullyPaid } from '../plots/update-plot-status';
-import { generateFixedSchedule } from '../common/schedule-calculator';
-import { calculateInstallmentDueDates } from '../common/installment-dates';
+import { generateSchedule } from '../common/schedule-calculator';
+import { assertAuthorizedForCustomPercentages } from '../common/installment-validation';
 
 @Injectable()
 export class CustomersService {
@@ -152,13 +152,14 @@ export class CustomersService {
   }
 
   /**
-   * Helper: Compute installment schedule with upfront downpayment and remainder absorption.
+   * Helper: Compute installment schedule with v2 configurable generator and basis points.
    */
   private computeInstallmentPlan(
     totalPrice: number,
     plan: any,
     pType: PaymentType,
     bookingDate: Date = new Date(),
+    session?: any,
   ) {
     if (pType === PaymentType.one_time) {
       return {
@@ -168,37 +169,48 @@ export class CustomersService {
       };
     }
 
-    const rawYears = plan?.planYears ?? plan?.years ?? plan?.totalYears ?? 1;
-    const planYears = Number(rawYears);
-    if (![1, 2, 3, 4, 5].includes(planYears)) {
-      throw new BadRequestException({
-        error: 'INVALID_PLAN_YEARS',
-        message: 'Plan length must be 1, 2, 3, 4, or 5 years.',
-      });
+    if (session) {
+      assertAuthorizedForCustomPercentages(session, plan?.downPaymentPercent, plan?.biannualPercent);
     }
 
-    const schedule = generateFixedSchedule({
+    const rawYears = plan?.planYears ?? plan?.years ?? plan?.totalYears ?? 1;
+    const planYears = Number(rawYears);
+
+    const downPaymentPercent = plan?.downPaymentPercent ?? 25;
+    const biannualPercent = plan?.biannualPercent ?? 28.8;
+
+    const res = generateSchedule({
       plotPriceRupees: totalPrice,
       planYears,
+      downPaymentPercent,
+      biannualPercent,
       bookingDate,
+      scheduleVersion: 2,
     });
 
-    const totalRows = planYears * 12;
-    const biannualCount = planYears * 2;
-    const monthlyCount = totalRows - 1 - biannualCount - 1;
+    const downBp = Math.round(downPaymentPercent * 100);
+    const biBp = Math.round(biannualPercent * 100);
+    const possBp = 800;
+    const monthlyBp = 10000 - downBp - biBp - possBp;
 
     const installmentPlanData = {
+      scheduleVersion: 2,
       planYears,
       totalPayment: totalPrice,
-      downpayment: schedule[0].amount,
-      monthlyInstallmentCount: monthlyCount,
-      biannualInstallmentCount: biannualCount,
-      numberOfInstallments: monthlyCount + biannualCount,
+      downPaymentBp: downBp,
+      biannualBp: biBp,
+      possessionBp: possBp,
+      monthlyBp,
+      downpayment: res.rows[0].amount,
+      rowCount: res.rowCount,
+      monthlyInstallmentCount: res.monthlyInstallmentCount,
+      biannualInstallmentCount: res.biannualInstallmentCount,
+      numberOfInstallments: res.numberOfInstallments,
     };
 
     return {
       installmentPlanData,
-      schedule,
+      schedule: res.rows,
       planYears,
     };
   }
@@ -1297,7 +1309,7 @@ export class CustomersService {
       const {
         installmentPlanData,
         schedule,
-      } = this.computeInstallmentPlan(effectivePrice, dto.installmentPlan, pType, bookingDate);
+      } = this.computeInstallmentPlan(effectivePrice, dto.installmentPlan, pType, bookingDate, session);
 
       // 1. Resolve & Update Customer (Merge into existing member if confirmed, or update current minimal customer)
       let effectiveCustomer: any = null;
@@ -2017,7 +2029,7 @@ export class CustomersService {
       const {
         installmentPlanData,
         schedule,
-      } = this.computeInstallmentPlan(effectivePrice, dto.installmentPlan, pType, now);
+      } = this.computeInstallmentPlan(effectivePrice, dto.installmentPlan, pType, now, session);
 
       // 1. Create Customer
       const customer = await tx.customer.create({
@@ -2348,7 +2360,7 @@ export class CustomersService {
       const {
         installmentPlanData,
         schedule,
-      } = this.computeInstallmentPlan(effectivePrice, dto.installmentPlan, pType, now);
+      } = this.computeInstallmentPlan(effectivePrice, dto.installmentPlan, pType, now, session);
 
       // 1. Create Booking
       const booking = await tx.booking.create({
@@ -3530,7 +3542,7 @@ export class CustomersService {
       const {
         installmentPlanData,
         schedule,
-      } = this.computeInstallmentPlan(effectivePrice, dto.installmentPlan, pType, now);
+      } = this.computeInstallmentPlan(effectivePrice, dto.installmentPlan, pType, now, session);
 
       // 2. Update plot status if full payment
       const targetPlotStatus = pType === PaymentType.one_time ? PlotStatus.allotted : PlotStatus.booked;

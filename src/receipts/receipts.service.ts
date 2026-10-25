@@ -508,7 +508,7 @@ export class ReceiptsService {
                   ? 'Possession'
                   : targetPaymentRecord.feeType === 'plot_biannual'
                   ? `Bi-Annual #${targetPaymentRecord.installmentNumber || 1}`
-                  : `Installment #${targetPaymentRecord.installmentNumber || 1}`)
+                  : `Monthly installment #${targetPaymentRecord.installmentNumber || 1}`)
               : 'this bill';
             throw new BadRequestException({
               error: 'INVALID_REGULAR_AMOUNT',
@@ -637,7 +637,7 @@ export class ReceiptsService {
             ? 'Possession'
             : targetPaymentRecord?.feeType === 'plot_biannual'
             ? `Bi-Annual #${biannualNumber}`
-            : `Monthly #${targetPaymentRecord?.installmentNumber || dto.installmentNumber || 1}`)
+            : `Monthly installment #${targetPaymentRecord?.installmentNumber || dto.installmentNumber || 1}`)
         : 'Full Payment';
 
       await tx.auditEntry.create({
@@ -2835,7 +2835,7 @@ export class ReceiptsService {
 
         let paymentDetails = isOneTime
           ? 'Payment: full upfront / one-time'
-          : (installmentNumber !== null ? `Installment #${installmentNumber}` : 'Payment: installment');
+          : (installmentNumber !== null ? `Monthly installment #${installmentNumber}` : 'Monthly installment');
 
         if (feeType === 'plot_biannual' || String(feeType || '').toLowerCase().includes('biannual')) {
           paymentDetails = `Bi-Annual #${installmentNumber ?? 1}`;
