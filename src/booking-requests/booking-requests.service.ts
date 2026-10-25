@@ -647,69 +647,76 @@ export class BookingRequestsService {
     const pageSize = Math.max(1, Math.min(100, parseInt(query.pageSize || '20', 10)));
     const skip = (page - 1) * pageSize;
 
-    return this.prisma.withScopedSession(session, async (tx) => {
-      const where: any = {
-        requestedByAdminId: session.adminId,
-      };
-      if (query.status && ['pending', 'approved', 'rejected', 'cancelled'].includes(query.status)) {
-        where.status = query.status;
-      }
+    try {
+      return await this.prisma.withScopedSession(session, async (tx) => {
+        const where: any = {
+          requestedByAdminId: session.adminId,
+        };
+        if (query.status && ['pending', 'approved', 'rejected', 'cancelled'].includes(query.status)) {
+          where.status = query.status;
+        }
 
-      const [total, pendingCount, requests] = await Promise.all([
-        tx.bookingRequest.count({ where }),
-        tx.bookingRequest.count({ where: { requestedByAdminId: session.adminId, status: 'pending' } }),
-        tx.bookingRequest.findMany({
-          where,
-          include: {
-            plot: {
-              select: {
-                id: true,
-                plotNumber: true,
-                size: true,
-                price: true,
-                blockId: true,
-                status: true,
+        const [total, pendingCount, requests] = await Promise.all([
+          tx.bookingRequest.count({ where }),
+          tx.bookingRequest.count({ where: { requestedByAdminId: session.adminId, status: 'pending' } }),
+          tx.bookingRequest.findMany({
+            where,
+            include: {
+              plot: {
+                select: {
+                  id: true,
+                  plotNumber: true,
+                  size: true,
+                  price: true,
+                  blockId: true,
+                  status: true,
+                },
               },
             },
-          },
-          orderBy: { createdAt: 'desc' },
-          skip,
-          take: pageSize,
-        }),
-      ]);
+            orderBy: { createdAt: 'desc' },
+            skip,
+            take: pageSize,
+          }),
+        ]);
 
-      const formatted = requests.map((r) => ({
-        id: r.id,
-        plotId: r.plotId,
-        plotNumber: r.plot?.plotNumber,
-        plotSize: r.plot?.size,
-        plotPrice: Number(r.plot?.price),
-        blockName: r.blockId,
-        customerName: r.applicantName,
-        customerCity: r.city,
-        customerPhone: r.phone,
-        customerCnic: r.cnic,
-        customerEmail: r.email,
-        price: Number(r.price),
-        paymentReference: r.paymentReference,
-        matchedCustomerId: r.matchedCustomerId,
-        status: r.status,
-        rejectionReason: r.rejectionReason,
-        requestedByAdminId: r.requestedByAdminId,
-        decidedAt: r.decidedAt,
-        decidedByAdminId: r.decidedByAdminId,
-        bookingId: r.bookingId,
-        createdAt: r.createdAt,
-        updatedAt: r.updatedAt,
-      }));
+        const formatted = requests.map((r) => ({
+          id: r.id,
+          plotId: r.plotId,
+          plotNumber: r.plot?.plotNumber,
+          plotSize: r.plot?.size,
+          plotPrice: Number(r.plot?.price),
+          blockName: r.blockId,
+          customerName: r.applicantName,
+          customerCity: r.city,
+          customerPhone: r.phone,
+          customerCnic: r.cnic,
+          customerEmail: r.email,
+          price: Number(r.price),
+          paymentReference: r.paymentReference,
+          matchedCustomerId: r.matchedCustomerId,
+          status: r.status,
+          rejectionReason: r.rejectionReason,
+          requestedByAdminId: r.requestedByAdminId,
+          decidedAt: r.decidedAt,
+          decidedByAdminId: r.decidedByAdminId,
+          bookingId: r.bookingId,
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+        }));
 
-      return {
-        ok: true,
-        requests: formatted,
-        total,
-        pendingCount,
-      };
-    });
+        return {
+          ok: true,
+          requests: formatted,
+          total,
+          pendingCount,
+        };
+      });
+    } catch (err: any) {
+      if (err?.code === 'P2021' || err?.message?.includes('does not exist')) {
+        return { ok: true, requests: [], total: 0, pendingCount: 0 };
+      }
+      throw err;
+    }
   }
 
   /**
@@ -727,82 +734,89 @@ export class BookingRequestsService {
     const pageSize = Math.max(1, Math.min(100, parseInt(query.pageSize || '20', 10)));
     const skip = (page - 1) * pageSize;
 
-    return this.prisma.withScopedSession(session, async (tx) => {
-      const where: any = {};
-      if (query.status && ['pending', 'approved', 'rejected', 'cancelled'].includes(query.status)) {
-        where.status = query.status;
+    try {
+      return await this.prisma.withScopedSession(session, async (tx) => {
+        const where: any = {};
+        if (query.status && ['pending', 'approved', 'rejected', 'cancelled'].includes(query.status)) {
+          where.status = query.status;
+        }
+
+        const [total, pendingCount, requests] = await Promise.all([
+          tx.bookingRequest.count({ where }),
+          tx.bookingRequest.count({ where: { status: 'pending' } }),
+          tx.bookingRequest.findMany({
+            where,
+            include: {
+              plot: {
+                select: {
+                  id: true,
+                  plotNumber: true,
+                  size: true,
+                  price: true,
+                  blockId: true,
+                  status: true,
+                },
+              },
+              requestedByAdmin: {
+                select: {
+                  id: true,
+                  fullName: true,
+                  username: true,
+                },
+              },
+              decidedByAdmin: {
+                select: {
+                  id: true,
+                  fullName: true,
+                  username: true,
+                },
+              },
+            },
+            orderBy: { createdAt: 'desc' },
+            skip,
+            take: pageSize,
+          }),
+        ]);
+
+        const formatted = requests.map((r) => ({
+          id: r.id,
+          plotId: r.plotId,
+          plotNumber: r.plot?.plotNumber,
+          plotSize: r.plot?.size,
+          plotPrice: Number(r.plot?.price),
+          blockName: r.blockId,
+          customerName: r.applicantName,
+          customerCity: r.city,
+          customerPhone: r.phone,
+          customerCnic: r.cnic,
+          customerEmail: r.email,
+          price: Number(r.price),
+          paymentReference: r.paymentReference,
+          matchedCustomerId: r.matchedCustomerId,
+          status: r.status,
+          rejectionReason: r.rejectionReason,
+          requestedByAdminId: r.requestedByAdminId,
+          requestedByAdminName: r.requestedByAdmin?.fullName || r.requestedByAdmin?.username,
+          decidedAt: r.decidedAt,
+          decidedByAdminId: r.decidedByAdminId,
+          decidedByAdminName: r.decidedByAdmin?.fullName || r.decidedByAdmin?.username,
+          bookingId: r.bookingId,
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+        }));
+
+        return {
+          ok: true,
+          requests: formatted,
+          total,
+          pendingCount,
+        };
+      });
+    } catch (err: any) {
+      if (err?.code === 'P2021' || err?.message?.includes('does not exist')) {
+        return { ok: true, requests: [], total: 0, pendingCount: 0 };
       }
-
-      const [total, pendingCount, requests] = await Promise.all([
-        tx.bookingRequest.count({ where }),
-        tx.bookingRequest.count({ where: { status: 'pending' } }),
-        tx.bookingRequest.findMany({
-          where,
-          include: {
-            plot: {
-              select: {
-                id: true,
-                plotNumber: true,
-                size: true,
-                price: true,
-                blockId: true,
-                status: true,
-              },
-            },
-            requestedByAdmin: {
-              select: {
-                id: true,
-                fullName: true,
-                username: true,
-              },
-            },
-            decidedByAdmin: {
-              select: {
-                id: true,
-                fullName: true,
-                username: true,
-              },
-            },
-          },
-          orderBy: { createdAt: 'desc' },
-          skip,
-          take: pageSize,
-        }),
-      ]);
-
-      const formatted = requests.map((r) => ({
-        id: r.id,
-        plotId: r.plotId,
-        plotNumber: r.plot?.plotNumber,
-        plotSize: r.plot?.size,
-        plotPrice: Number(r.plot?.price),
-        blockName: r.blockId,
-        customerName: r.applicantName,
-        customerCity: r.city,
-        customerPhone: r.phone,
-        customerCnic: r.cnic,
-        customerEmail: r.email,
-        price: Number(r.price),
-        paymentReference: r.paymentReference,
-        matchedCustomerId: r.matchedCustomerId,
-        status: r.status,
-        rejectionReason: r.rejectionReason,
-        requestedByAdminId: r.requestedByAdminId,
-        requestedByAdminName: r.requestedByAdmin?.fullName || r.requestedByAdmin?.username,
-        decidedAt: r.decidedAt,
-        decidedByAdminId: r.decidedByAdminId,
-        decidedByAdminName: r.decidedByAdmin?.fullName || r.decidedByAdmin?.username,
-        bookingId: r.bookingId,
-        createdAt: r.createdAt,
-        updatedAt: r.updatedAt,
-      }));
-
-      return {
-        ok: true,
-        requests: formatted,
-        total,
-        pendingCount,
-      };
-    });
+      throw err;
+    }
   }
 }

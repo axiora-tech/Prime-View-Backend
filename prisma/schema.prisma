@@ -130,6 +130,7 @@ model Block {
   totalPlots  Int?
   plots       Plot[]
   assignments BlockAssignment[]
+  bookingRequests BookingRequest[]
 }
 
 model Plot {
@@ -217,7 +218,7 @@ model Customer {
   registrationStatus  RegistrationStatus  @default(minimal)
   fullName            String
   fatherOrHusbandName String?
-  cnic                String?
+  cnic                String?             @unique
   city                String?
   email               String?
   phone               String?
@@ -243,7 +244,6 @@ model Customer {
   strikes             CustomerStrike[]
   receipts            ReceiptSubmission[]
 
-  @@index([cnic])
   @@index([fullName])
 }
 
@@ -281,6 +281,7 @@ model Reservation {
   resolutionNote        String?
   Customer              Customer?         @relation(fields: [customerId], references: [id])
   customerId            String?
+  bookingRequests       BookingRequest[]
 
   @@index([plotId, status])
 }
@@ -302,6 +303,7 @@ model Booking {
   createdByAdminId    String
   payments            PaymentRecord[]
   societyDocuments    SocietyDocument[]
+  bookingRequests     BookingRequest[]
 
   @@index([customerId])
   @@index([bookingDate])
@@ -509,34 +511,39 @@ model Inquiry {
 
 // ── 11. Sub-Admin Booking Requests ──
 model BookingRequest {
-  id                  String     @id @default(uuid())
+  id                  String       @id @default(uuid())
   plotId              String
-  plot                Plot       @relation(fields: [plotId], references: [id])
+  plot                Plot         @relation(fields: [plotId], references: [id])
   blockId             String
+  block               Block        @relation(fields: [blockId], references: [id])
   requestedByAdminId  String
-  requestedByAdmin    AdminUser  @relation("RequestedBookingRequests", fields: [requestedByAdminId], references: [id])
+  requestedByAdmin    AdminUser    @relation("RequestedBookingRequests", fields: [requestedByAdminId], references: [id])
   applicantName       String
   city                String
   phone               String
   cnic                String?
   email               String?
   paymentReference    String
-  price               Decimal    @db.Decimal(14, 2)
+  price               Decimal      @db.Decimal(14, 2)
   matchedCustomerId   String?
-  matchedCustomer     Customer?  @relation(fields: [matchedCustomerId], references: [id])
+  matchedCustomer     Customer?    @relation(fields: [matchedCustomerId], references: [id], onDelete: SetNull)
   sourceReservationId String?
-  previousPlotStatus  PlotStatus @default(available)
-  status              String     @default("pending") // pending | approved | rejected | cancelled
+  sourceReservation   Reservation? @relation(fields: [sourceReservationId], references: [id], onDelete: SetNull)
+  previousPlotStatus  PlotStatus   @default(available)
+  status              String       @default("pending") // pending | approved | rejected | cancelled
   rejectionReason     String?
   decidedByAdminId    String?
-  decidedByAdmin      AdminUser? @relation("DecidedBookingRequests", fields: [decidedByAdminId], references: [id])
+  decidedByAdmin      AdminUser?   @relation("DecidedBookingRequests", fields: [decidedByAdminId], references: [id])
   decidedAt           DateTime?
   bookingId           String?
-  createdAt           DateTime   @default(now())
-  updatedAt           DateTime   @updatedAt
+  booking             Booking?     @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
 
   @@index([plotId])
+  @@index([blockId])
   @@index([requestedByAdminId, status])
   @@index([status, createdAt])
 }
+
 

@@ -409,10 +409,13 @@ export class PlotsService {
       }
 
       if (plot.lockReason === 'booking_request_pending') {
-        throw new ConflictException({
-          error: 'BOOKING_REQUEST_PENDING',
-          message: 'Cannot release lock: A booking request is currently pending for this plot.',
-        });
+        // Point 6: When sub-admin form closes after "Send Booking Request", return success quietly (no-op, lock kept)
+        return {
+          ok: true,
+          message: 'Plot lock retained for pending booking request.',
+          plot,
+          lockKept: true,
+        };
       }
 
       if (plot.lockedBy !== session.adminId && session.role !== 'super_admin') {
@@ -444,20 +447,25 @@ export class PlotsService {
         },
       });
 
-      return updatedPlot;
+      return { updatedPlot, lockKept: false };
     });
 
-    void this.realtime.broadcast(`block:${result.blockId}`, 'PLOT_UNLOCKED', {
-      plotId: result.id,
-      blockId: result.blockId,
+    if (result.lockKept) {
+      return { ok: true, message: 'Plot lock retained for pending booking request.', plot: result.plot, lockKept: true };
+    }
+
+    const unPlot = result.updatedPlot!;
+    void this.realtime.broadcast(`block:${unPlot.blockId}`, 'PLOT_UNLOCKED', {
+      plotId: unPlot.id,
+      blockId: unPlot.blockId,
       lockReason: null,
       lockedBy: null,
       lockedByName: null,
       lockedAt: null,
-      status: result.status,
+      status: unPlot.status,
     });
 
-    return { ok: true, plot: result };
+    return { ok: true, plot: unPlot };
   }
 
   /**

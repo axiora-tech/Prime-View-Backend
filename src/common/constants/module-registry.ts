@@ -15,6 +15,7 @@ export const MODULE_REGISTRY: readonly ModuleRegistryItem[] = [
   { key: 'can_verify_receipts', label: 'Receipt Verification Authority', moduleId: 'receipts' },
   { key: 'can_view_inventory', label: 'View Inventory Overview', moduleId: 'inventory' },
   { key: 'can_view_master_plan', label: 'View Master Plan', moduleId: 'master_plan' },
+  { key: 'can_view_my_booking_requests', label: 'View My Booking Requests', moduleId: 'booking_requests' },
 ] as const;
 
 export type PermissionKey = typeof MODULE_REGISTRY[number]['key'];

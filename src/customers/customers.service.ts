@@ -1317,24 +1317,92 @@ export class CustomersService {
           });
         }
 
-        // c. Check minimal customer has no other documents
+        // c. Check minimal customer has no other documents (including bookingId IS NULL such as applicant_photo or cnic_copy)
         const otherDocsCount = await tx.customerDocument.count({
           where: {
             customerId: customer.id,
-            bookingId: { not: booking.id },
+            OR: [
+              { bookingId: null },
+              { bookingId: { not: booking.id } },
+            ],
           },
         });
         if (otherDocsCount > 0) {
           throw new ConflictException({
             error: 'CANNOT_MERGE_HAS_OTHER_DOCUMENTS',
-            message: 'Cannot merge minimal customer: member has independent documents on file.',
+            message: 'Cannot merge minimal customer: member has independent documents on file (e.g. profile photo or documents not tied to this booking).',
           });
         }
 
-        // d. Move existing documents for this booking to existing member
+        // d. Check other SocietyDocuments
+        const otherSocietyDocsCount = await tx.societyDocument.count({
+          where: {
+            customerId: customer.id,
+            bookingId: { not: booking.id },
+          },
+        });
+        if (otherSocietyDocsCount > 0) {
+          throw new ConflictException({
+            error: 'CANNOT_MERGE_HAS_OTHER_DOCUMENTS',
+            message: 'Cannot merge minimal customer: member has society documents for other bookings.',
+          });
+        }
+
+        // e. Check CustomerStrike
+        const strikesCount = await tx.customerStrike.count({
+          where: { customerId: customer.id },
+        });
+        if (strikesCount > 0) {
+          throw new ConflictException({
+            error: 'CANNOT_MERGE_HAS_STRIKES',
+            message: 'Cannot merge minimal customer: member has strike records on file.',
+          });
+        }
+
+        // f. Check Reservation
+        const resCount = await tx.reservation.count({
+          where: { customerId: customer.id },
+        });
+        if (resCount > 0) {
+          throw new ConflictException({
+            error: 'CANNOT_MERGE_HAS_RESERVATIONS',
+            message: 'Cannot merge minimal customer: member has reservations associated with their account.',
+          });
+        }
+
+        // g. Check ReceiptSubmission for other bookings
+        const otherReceiptsCount = await tx.receiptSubmission.count({
+          where: {
+            customerId: customer.id,
+            bookingId: { not: booking.id },
+          },
+        });
+        if (otherReceiptsCount > 0) {
+          throw new ConflictException({
+            error: 'CANNOT_MERGE_HAS_RECEIPTS',
+            message: 'Cannot merge minimal customer: member has receipts associated with other bookings.',
+          });
+        }
+
+        // h. Move existing documents and receipts for this booking to existing member
         await tx.customerDocument.updateMany({
           where: { customerId: customer.id, bookingId: booking.id },
           data: { customerId: existingMemberWithCnic.id },
+        });
+
+        await tx.societyDocument.updateMany({
+          where: { customerId: customer.id, bookingId: booking.id },
+          data: { customerId: existingMemberWithCnic.id },
+        });
+
+        await tx.receiptSubmission.updateMany({
+          where: { customerId: customer.id, bookingId: booking.id },
+          data: { customerId: existingMemberWithCnic.id },
+        });
+
+        await tx.bookingRequest.updateMany({
+          where: { matchedCustomerId: customer.id },
+          data: { matchedCustomerId: existingMemberWithCnic.id },
         });
 
         // e. Move the Booking and plot currentOwnerId to existing member
