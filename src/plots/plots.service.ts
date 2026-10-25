@@ -97,8 +97,11 @@ export class PlotsService {
           const admin = adminMap.get(p.lockedBy);
           lockedByName = admin ? (admin.fullName || admin.username) : null;
         }
+        const isBookingPending = p.lockReason === 'booking_request_pending';
         return {
           ...withStatus,
+          status: isBookingPending ? 'pending' : withStatus.displayStatus,
+          displayStatus: isBookingPending ? 'pending' : withStatus.displayStatus,
           lockedByName,
         };
       });
@@ -145,7 +148,8 @@ export class PlotsService {
 
         return {
           id: p.id,
-          status: p.status,
+          status: isLongLock ? 'pending' : p.status,
+          displayStatus: isLongLock ? 'pending' : p.status,
           isAdjustment: p.isAdjustment,
           lockedBy,
           lockedByName,

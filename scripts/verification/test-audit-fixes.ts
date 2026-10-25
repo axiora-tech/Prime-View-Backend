@@ -211,11 +211,11 @@ async function runTests() {
     // 4. Bi-Annual #1: 50,000 (unpaid)
     // 5. Possession: 100,000 (unpaid)
     const bills = [
-      { id: 'b1', installmentNumber: 0, feeType: 'plot_downpayment', amount: 100000, paidAmount: 0, status: 'pending' },
-      { id: 'b2', installmentNumber: 1, feeType: 'plot_installment', amount: 20000, paidAmount: 0, status: 'pending' },
-      { id: 'b3', installmentNumber: 2, feeType: 'plot_installment', amount: 20000, paidAmount: 0, status: 'pending' },
-      { id: 'b4', installmentNumber: 1, feeType: 'plot_biannual', amount: 50000, paidAmount: 0, status: 'pending' },
-      { id: 'b5', installmentNumber: 0, feeType: 'plot_possession', amount: 100000, paidAmount: 0, status: 'pending' },
+      { id: 'b1', installmentNumber: 0, feeType: 'plot_downpayment', amount: 100000, paidAmount: 0, status: 'pending', dueDate: new Date() },
+      { id: 'b2', installmentNumber: 1, feeType: 'plot_installment', amount: 20000, paidAmount: 0, status: 'pending', dueDate: new Date() },
+      { id: 'b3', installmentNumber: 2, feeType: 'plot_installment', amount: 20000, paidAmount: 0, status: 'pending', dueDate: new Date() },
+      { id: 'b4', installmentNumber: 1, feeType: 'plot_biannual', amount: 50000, paidAmount: 0, status: 'pending', dueDate: new Date() },
+      { id: 'b5', installmentNumber: 0, feeType: 'plot_possession', amount: 100000, paidAmount: 0, status: 'pending', dueDate: new Date() },
     ];
 
     const totalBalance = bills.reduce((sum, b) => sum + (b.amount - b.paidAmount), 0); // 290,000

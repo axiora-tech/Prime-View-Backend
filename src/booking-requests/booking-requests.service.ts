@@ -204,7 +204,7 @@ export class BookingRequestsService {
       lockedBy: session.adminId,
       lockedByName: session.fullName || session.username,
       lockedAt: new Date().toISOString(),
-      status: result.plot.status,
+      status: 'pending',
     });
 
     void this.realtime.broadcast('admin_notifications', 'BOOKING_REQUEST_CREATED', {
