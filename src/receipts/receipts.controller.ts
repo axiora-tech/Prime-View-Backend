@@ -45,8 +45,15 @@ export class ReceiptsController {
   async recordManualPayment(
     @Body() dto: RecordManualPaymentDto,
     @CurrentSession() session: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ) {
-    return this.receiptsService.recordManualPayment(dto, session);
+    if (!idempotencyKey || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
+      throw new BadRequestException({
+        error: 'MISSING_IDEMPOTENCY_KEY',
+        message: 'Idempotency-Key header is required for manual payment.',
+      });
+    }
+    return this.receiptsService.recordManualPayment(dto, session, idempotencyKey.trim());
   }
 
   @Get()

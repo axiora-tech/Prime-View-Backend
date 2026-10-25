@@ -145,6 +145,138 @@ export class ReceiptsService {
   ) {}
 
   /**
+   * Helper: Validate receipt image/document upload against 5MB limit and real mime/executable check.
+   */
+  private async validateReceiptImageUpload(receiptFileUrl: string, receiptFileName?: string) {
+    const trimmedUrl = (receiptFileUrl || '').trim();
+    if (!trimmedUrl) return;
+
+    if (trimmedUrl.startsWith('data:')) {
+      const match = trimmedUrl.match(/^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,(.+)$/s);
+      if (!match) {
+        throw new BadRequestException({
+          error: 'INVALID_DATA_URL',
+          message: 'Receipt upload rejected: INVALID_DATA_URL',
+        });
+      }
+
+      const dataMime = (match[1] || '').toLowerCase().trim();
+      const base64Payload = match[2].trim();
+
+      if (!base64Payload) {
+        throw new BadRequestException({
+          error: 'INVALID_DATA_URL',
+          message: 'Receipt upload rejected: INVALID_DATA_URL',
+        });
+      }
+
+      // Cap decoded size before allocating huge buffers (5MB = 5120 * 1024)
+      const maxBytes = 5120 * 1024;
+      let padding = 0;
+      if (base64Payload.endsWith('==')) padding = 2;
+      else if (base64Payload.endsWith('=')) padding = 1;
+      const estimatedSize = Math.floor((base64Payload.length * 3) / 4) - padding;
+      if (estimatedSize > maxBytes) {
+        throw new BadRequestException({
+          error: 'FILE_TOO_LARGE',
+          message: 'Receipt upload rejected: FILE_TOO_LARGE',
+        });
+      }
+
+      let buffer: Buffer;
+      try {
+        buffer = Buffer.from(base64Payload, 'base64');
+        if (buffer.length === 0) {
+          throw new Error('Empty buffer');
+        }
+      } catch {
+        throw new BadRequestException({
+          error: 'INVALID_DATA_URL',
+          message: 'Receipt upload rejected: INVALID_DATA_URL',
+        });
+      }
+
+      if (buffer.length > maxBytes) {
+        throw new BadRequestException({
+          error: 'FILE_TOO_LARGE',
+          message: 'Receipt upload rejected: FILE_TOO_LARGE',
+        });
+      }
+
+      let syntheticName = 'upload.jpg';
+      if (receiptFileName && typeof receiptFileName === 'string') {
+        const dotIdx = receiptFileName.lastIndexOf('.');
+        if (dotIdx > 0) {
+          const ext = receiptFileName.substring(dotIdx + 1).toLowerCase();
+          const EXT_TO_MIME: Record<string, string> = {
+            jpg: 'image/jpeg',
+            jpeg: 'image/jpeg',
+            png: 'image/png',
+            webp: 'image/webp',
+            pdf: 'application/pdf',
+          };
+          if (EXT_TO_MIME[ext]) {
+            syntheticName = receiptFileName;
+          }
+        }
+      }
+      if (syntheticName === 'upload.jpg') {
+        if (dataMime === 'image/png') syntheticName = 'upload.png';
+        else if (dataMime === 'application/pdf') syntheticName = 'upload.pdf';
+        else if (dataMime === 'image/webp') syntheticName = 'upload.webp';
+      }
+
+      const allowedMimes = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+      const expectedMime = allowedMimes.includes(dataMime) ? dataMime : (dataMime || 'image/jpeg');
+
+      const fileCheck = await this.storageService.verifyUploadedObject(
+        'receipts',
+        syntheticName,
+        expectedMime,
+        maxBytes,
+        buffer,
+      );
+      if (!fileCheck.valid) {
+        const isExecutable = fileCheck.error === 'DISALLOWED_EXECUTABLE_CONTENT';
+        throw new BadRequestException({
+          error: fileCheck.error || 'INVALID_UPLOADED_FILE',
+          message: isExecutable
+            ? 'This file was not accepted. A receipt must be a photo or a PDF. This file contains program content, so it cannot be uploaded.'
+            : `Receipt upload rejected: ${fileCheck.error}`,
+        });
+      }
+    } else {
+      const rawKey = trimmedUrl.includes('receipts:')
+        ? trimmedUrl.split('receipts:')[1]
+        : trimmedUrl.split('/receipts/')[1] || trimmedUrl;
+      const cleanKey = rawKey.split('?')[0].trim();
+      const dotIdx = cleanKey.lastIndexOf('.');
+      const ext = dotIdx > 0 ? cleanKey.substring(dotIdx + 1).toLowerCase() : 'jpg';
+      const EXT_TO_MIME: Record<string, string> = {
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        png: 'image/png',
+        webp: 'image/webp',
+        pdf: 'application/pdf',
+      };
+      const expectedMime = EXT_TO_MIME[ext] || 'image/jpeg';
+      const fileCheck = await this.storageService.verifyUploadedObject('receipts', cleanKey, expectedMime);
+      if (!fileCheck.valid) {
+        if (cleanKey) {
+          await this.storageService.deleteUploadedObject('receipts', cleanKey).catch(() => {});
+        }
+        const isExecutable = fileCheck.error === 'DISALLOWED_EXECUTABLE_CONTENT';
+        throw new BadRequestException({
+          error: fileCheck.error || 'INVALID_UPLOADED_FILE',
+          message: isExecutable
+            ? 'This file was not accepted. A receipt must be a photo or a PDF. This file contains program content, so it cannot be uploaded.'
+            : `Receipt upload rejected: ${fileCheck.error}`,
+        });
+      }
+    }
+  }
+
+  /**
    * 1. POST /receipts
    * Customer submits a deposit receipt for verification.
    */
@@ -192,132 +324,7 @@ export class ReceiptsService {
 
     // Post-Upload Verification Step (Method B - Doc 10 §6)
     if (dto.receiptFileUrl) {
-      const trimmedUrl = dto.receiptFileUrl.trim();
-      if (trimmedUrl.startsWith('data:')) {
-        // Parse data:<mime>;base64,<payload>
-        const match = trimmedUrl.match(/^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,(.+)$/s);
-        if (!match) {
-          throw new BadRequestException({
-            error: 'INVALID_DATA_URL',
-            message: 'Receipt upload rejected: INVALID_DATA_URL',
-          });
-        }
-
-        const dataMime = (match[1] || '').toLowerCase().trim();
-        const base64Payload = match[2].trim();
-
-        if (!base64Payload) {
-          throw new BadRequestException({
-            error: 'INVALID_DATA_URL',
-            message: 'Receipt upload rejected: INVALID_DATA_URL',
-          });
-        }
-
-        // Cap decoded size before allocating huge buffers (reject over bucket maxSizeKb, 5MB = 5120 * 1024)
-        const maxBytes = 5120 * 1024;
-        let padding = 0;
-        if (base64Payload.endsWith('==')) padding = 2;
-        else if (base64Payload.endsWith('=')) padding = 1;
-        const estimatedSize = Math.floor((base64Payload.length * 3) / 4) - padding;
-        if (estimatedSize > maxBytes) {
-          throw new BadRequestException({
-            error: 'FILE_TOO_LARGE',
-            message: 'Receipt upload rejected: FILE_TOO_LARGE',
-          });
-        }
-
-        let buffer: Buffer;
-        try {
-          buffer = Buffer.from(base64Payload, 'base64');
-          if (buffer.length === 0) {
-            throw new Error('Empty buffer');
-          }
-        } catch {
-          throw new BadRequestException({
-            error: 'INVALID_DATA_URL',
-            message: 'Receipt upload rejected: INVALID_DATA_URL',
-          });
-        }
-
-        if (buffer.length > maxBytes) {
-          throw new BadRequestException({
-            error: 'FILE_TOO_LARGE',
-            message: 'Receipt upload rejected: FILE_TOO_LARGE',
-          });
-        }
-
-        // Synthetic object name for data URLs: use receiptFileName if present and has an allowed extension, else upload.jpg
-        let syntheticName = 'upload.jpg';
-        if (dto.receiptFileName && typeof dto.receiptFileName === 'string') {
-          const dotIdx = dto.receiptFileName.lastIndexOf('.');
-          if (dotIdx > 0) {
-            const ext = dto.receiptFileName.substring(dotIdx + 1).toLowerCase();
-            const EXT_TO_MIME: Record<string, string> = {
-              jpg: 'image/jpeg',
-              jpeg: 'image/jpeg',
-              png: 'image/png',
-              webp: 'image/webp',
-              pdf: 'application/pdf',
-            };
-            if (EXT_TO_MIME[ext]) {
-              syntheticName = dto.receiptFileName;
-            }
-          }
-        }
-        if (syntheticName === 'upload.jpg') {
-          if (dataMime === 'image/png') syntheticName = 'upload.png';
-          else if (dataMime === 'application/pdf') syntheticName = 'upload.pdf';
-          else if (dataMime === 'image/webp') syntheticName = 'upload.webp';
-        }
-
-        const allowedMimes = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
-        const expectedMime = allowedMimes.includes(dataMime) ? dataMime : (dataMime || 'image/jpeg');
-
-        const fileCheck = await this.storageService.verifyUploadedObject(
-          'receipts',
-          syntheticName,
-          expectedMime,
-          maxBytes,
-          buffer,
-        );
-        if (!fileCheck.valid) {
-          const isExecutable = fileCheck.error === 'DISALLOWED_EXECUTABLE_CONTENT';
-          throw new BadRequestException({
-            error: fileCheck.error || 'INVALID_UPLOADED_FILE',
-            message: isExecutable
-              ? 'This file was not accepted. A receipt must be a photo or a PDF. This file contains program content, so it cannot be uploaded.'
-              : `Receipt upload rejected: ${fileCheck.error}`,
-          });
-        }
-      } else {
-        const rawKey = trimmedUrl.includes('receipts:')
-          ? trimmedUrl.split('receipts:')[1]
-          : trimmedUrl.split('/receipts/')[1] || trimmedUrl;
-        const cleanKey = rawKey.split('?')[0].trim();
-        const dotIdx = cleanKey.lastIndexOf('.');
-        const ext = dotIdx > 0 ? cleanKey.substring(dotIdx + 1).toLowerCase() : 'jpg';
-        const EXT_TO_MIME: Record<string, string> = {
-          jpg: 'image/jpeg',
-          jpeg: 'image/jpeg',
-          png: 'image/png',
-          webp: 'image/webp',
-          pdf: 'application/pdf',
-        };
-        const expectedMime = EXT_TO_MIME[ext] || 'image/jpeg';
-        const fileCheck = await this.storageService.verifyUploadedObject('receipts', cleanKey, expectedMime);
-        if (!fileCheck.valid) {
-          if (cleanKey) {
-            await this.storageService.deleteUploadedObject('receipts', cleanKey).catch(() => {});
-          }
-          const isExecutable = fileCheck.error === 'DISALLOWED_EXECUTABLE_CONTENT';
-          throw new BadRequestException({
-            error: fileCheck.error || 'INVALID_UPLOADED_FILE',
-            message: isExecutable
-              ? 'This file was not accepted. A receipt must be a photo or a PDF. This file contains program content, so it cannot be uploaded.'
-              : `Receipt upload rejected: ${fileCheck.error}`,
-          });
-        }
-      }
+      await this.validateReceiptImageUpload(dto.receiptFileUrl, dto.receiptFileName);
     }
 
     // Verify plot ownership
@@ -1083,8 +1090,19 @@ export class ReceiptsService {
       });
     }
 
-    const isAdmin = session.role === 'super_admin' || session.role === 'admin' || Boolean(session.permissions?.can_verify_receipts);
-    const customerId = isAdmin
+    const isSuper = session.role === 'super_admin';
+    const isCustomer = session.role === 'customer' || (!session.role && session.customerId);
+
+    if (!isSuper && !isCustomer) {
+      if (!session.permissions?.can_verify_receipts) {
+        throw new ForbiddenException({
+          error: 'FORBIDDEN',
+          message: 'You do not have Receipt Verification Authority.',
+        });
+      }
+    }
+
+    const customerId = !isCustomer
       ? (targetCustomerId ? String(targetCustomerId).trim() : undefined)
       : (session.sub || session.id || session.customerId);
 
@@ -1100,11 +1118,21 @@ export class ReceiptsService {
       }
       return tx.booking.findFirst({
         where: whereClause,
-        include: { payments: true },
+        include: { payments: true, plot: true },
       });
     });
 
     if (!booking) throw new NotFoundException({ error: 'BOOKING_NOT_FOUND', message: 'Booking not found or not owned by you.' });
+
+    if (!isSuper && !isCustomer) {
+      const assigned = session.assignedBlocks || [];
+      if (!booking.plot?.blockId || !assigned.includes(booking.plot.blockId)) {
+        throw new ForbiddenException({
+          error: 'FORBIDDEN_BLOCK',
+          message: 'You do not have administrative access to this plot block.',
+        });
+      }
+    }
     if (booking.paymentType !== 'installment') {
       throw new BadRequestException({
         error: 'BALLOON_NOT_ALLOWED',
@@ -1471,6 +1499,7 @@ export class ReceiptsService {
             amount: true,
             paymentDate: true,
             transactionRef: true,
+            depositoryBank: true,
             customerId: true,
             previewData: true,
             replacesReceiptId: true,
@@ -1803,6 +1832,7 @@ export class ReceiptsService {
           });
         }
 
+        const method = (receipt as any).depositoryBank?.toLowerCase().includes('cash') ? 'cash' : 'bank';
         await tx.auditEntry.create({
           data: {
             actorId: session.adminId || session.username,
@@ -1811,11 +1841,19 @@ export class ReceiptsService {
             action: 'RECEIPT_VERIFIED',
             entityType: 'receipt',
             entityId: receiptId,
-            details: `Verified payment receipt ${receiptId} (${slipNumber}) for Member ${receipt.customer?.fullName || receipt.customerId} - PKR ${Number(receipt.amount).toLocaleString()}`,
+            details: `Verified payment receipt ${receiptId} (${slipNumber}) for Member ${receipt.customer?.fullName || receipt.customerId} - Plot ${plotNumber || 'N/A'} - PKR ${Number(receipt.amount).toLocaleString()}`,
             newValue: {
               slipNumber,
               securityHash,
               verifiedBy: session.fullName || session.username,
+              adminId: session.adminId || session.username,
+              memberId: receipt.customerId,
+              memberName: receipt.customer?.fullName || receipt.customerId,
+              plotId,
+              plotNumber,
+              amount: Number(receipt.amount),
+              method,
+              referenceId: receipt.transactionRef || null,
             },
           },
         });
@@ -2834,7 +2872,7 @@ export class ReceiptsService {
     return verifiedData;
   }
 
-  async recordManualPayment(dto: RecordManualPaymentDto, session: any) {
+  async recordManualPayment(dto: RecordManualPaymentDto, session: any, idempotencyKey: string) {
     const isSuper = session.role === 'super_admin';
     const hasAuth = Boolean(session.permissions?.can_verify_receipts);
 
@@ -2845,24 +2883,32 @@ export class ReceiptsService {
       });
     }
 
-    const hmacSecret = process.env.RECEIPT_HMAC_SECRET_V1?.trim();
-    if (!hmacSecret) {
-      throw new ServiceUnavailableException({
-        error: 'RECEIPT_SIGNING_SECRET_MISSING',
-        message: 'RECEIPT_HMAC_SECRET_V1 is not configured.',
+    if (!idempotencyKey || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
+      throw new BadRequestException({
+        error: 'MISSING_IDEMPOTENCY_KEY',
+        message: 'Idempotency-Key header is required for manual payment.',
       });
     }
+    const cleanIdempotencyKey = idempotencyKey.trim();
 
-    const rawOrigin = process.env.PUBLIC_RECEIPT_VERIFY_ORIGIN?.trim()?.replace(/\/$/, '');
-    const verifyOrigin = rawOrigin || 'https://primeview.pk';
+    // Deduplication check: if this Idempotency-Key already completed, replay the stored response
+    const existingIdemp = await this.prisma.withScopedSession(session, async (tx) => {
+      return tx.receiptApprovalIdempotency.findUnique({
+        where: { key: cleanIdempotencyKey },
+      });
+    });
+    if (existingIdemp && existingIdemp.status === 'SUCCEEDED' && existingIdemp.response) {
+      return existingIdemp.response;
+    }
 
-    const now = new Date();
-    const year = now.getFullYear();
-    const formatVersion = Number(process.env.RECEIPT_NUMBER_FORMAT_VERSION || '1');
+    // 1. Image validation (identical real mime, magic bytes, 5MB limit, and executable rejection)
+    if (dto.receiptFileUrl) {
+      await this.validateReceiptImageUpload(dto.receiptFileUrl, dto.receiptFileName);
+    }
 
-    return this.prisma.withScopedSession(session, async (tx) => {
-      // 1. Validate Customer
-      const customer = await tx.customer.findUnique({
+    // 2. Validate Customer
+    const customer = await this.prisma.withScopedSession(session, async (tx) => {
+      return tx.customer.findUnique({
         where: { id: dto.customerId },
         select: {
           id: true,
@@ -2872,16 +2918,18 @@ export class ReceiptsService {
           accountStatus: true,
         },
       });
+    });
 
-      if (!customer) {
-        throw new NotFoundException({
-          error: 'CUSTOMER_NOT_FOUND',
-          message: 'Member record not found.',
-        });
-      }
+    if (!customer) {
+      throw new NotFoundException({
+        error: 'CUSTOMER_NOT_FOUND',
+        message: 'Member record not found.',
+      });
+    }
 
-      // 2. Validate Booking
-      const booking = await tx.booking.findFirst({
+    // 3. Validate Booking with server-enforced block scoping
+    const booking = await this.prisma.withScopedSession(session, async (tx) => {
+      return tx.booking.findFirst({
         where: {
           customerId: dto.customerId,
           plotId: dto.plotId,
@@ -2892,324 +2940,131 @@ export class ReceiptsService {
           payments: true,
         },
       });
-
-      if (!booking) {
-        throw new NotFoundException({
-          error: 'BOOKING_NOT_FOUND',
-          message: 'Active plot booking not found for this member.',
-        });
-      }
-
-      // 3. Collect unpaid installments and calculate bounds
-      const installmentFeeTypes = ['plot_downpayment', 'plot_installment', 'plot_biannual', 'plot_possession'];
-      const dueStatuses = ['pending', 'overdue', 'partially_paid'];
-
-      const pendingPayments = booking.payments
-        .filter((p) => installmentFeeTypes.includes(p.feeType) && (dueStatuses.includes(p.status) || Number(p.paidAmount || 0) < Number(p.amount)))
-        .sort((a, b) => {
-          if (a.feeType === 'plot_downpayment' && b.feeType !== 'plot_downpayment') return -1;
-          if (b.feeType === 'plot_downpayment' && a.feeType !== 'plot_downpayment') return 1;
-          if (a.feeType === 'plot_possession' && b.feeType !== 'plot_possession') return 1;
-          if (b.feeType === 'plot_possession' && a.feeType !== 'plot_possession') return -1;
-          const timeA = a.dueDate ? new Date(a.dueDate).getTime() : 0;
-          const timeB = b.dueDate ? new Date(b.dueDate).getTime() : 0;
-          if (timeA !== timeB) return timeA - timeB;
-          return (a.installmentNumber || 0) - (b.installmentNumber || 0);
-        });
-
-      if (pendingPayments.length === 0) {
-        throw new BadRequestException({
-          error: 'NO_OUTSTANDING_PAYMENTS',
-          message: 'This plot has no remaining unpaid installments or balance due.',
-        });
-      }
-
-      const paymentRows: PaymentRecordRow[] = pendingPayments.map((p) => ({
-        id: p.id,
-        installmentNumber: p.installmentNumber,
-        dueDate: p.dueDate ? new Date(p.dueDate) : null,
-        amount: Number(p.amount),
-        paidAmount: Number(p.paidAmount || 0),
-        status: p.status,
-      }));
-
-      // Calculate total outstanding balance on this plot
-      const totalOutstanding = paymentRows.reduce((sum, r) => sum + (r.amount - r.paidAmount), 0);
-      const firstUnpaidBill = paymentRows[0];
-      const minAmount = firstUnpaidBill.amount - firstUnpaidBill.paidAmount;
-
-      if (dto.amount < minAmount) {
-        throw new BadRequestException({
-          error: 'AMOUNT_BELOW_MINIMUM',
-          message: `The minimum amount is the current unpaid installment of PKR ${minAmount.toLocaleString()}.`,
-        });
-      }
-
-      if (dto.amount > totalOutstanding) {
-        throw new BadRequestException({
-          error: 'AMOUNT_EXCEEDS_BALANCE',
-          message: `Amount exceeds the total remaining balance on the plot (PKR ${totalOutstanding.toLocaleString()}).`,
-        });
-      }
-
-      // 4. Run waterfall allocation engine
-      const engineResult = allocateBalloon(dto.amount, paymentRows);
-      if (engineResult.error) {
-        throw new UnprocessableEntityException({
-          error: 'ALLOCATION_ENGINE_ERROR',
-          message: engineResult.error,
-        });
-      }
-
-      // 5. Reserve unique Slip Number
-      let slipNumber: string | null = null;
-      let reservationId: string | null = null;
-
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        const candidate = formatVersion === 2
-          ? generateSlipNumber(year)
-          : `PV-SLIP-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-        const existingInReceipts = await tx.receiptSubmission.findUnique({
-          where: { slipNumber: candidate },
-          select: { id: true },
-        });
-        if (existingInReceipts) {
-          if (attempt === 3) {
-            throw new ServiceUnavailableException({
-              error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
-              message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
-            });
-          }
-          continue;
-        }
-
-        try {
-          const resRow = await tx.receiptNumberReservation.create({
-            data: {
-              slipNumber: candidate,
-              status: 'RESERVED',
-            },
-          });
-          slipNumber = candidate;
-          reservationId = resRow.id;
-          break;
-        } catch (resErr: any) {
-          if (resErr.code === 'P2002' || resErr.message?.includes('unique') || resErr.message?.includes('duplicate key')) {
-            if (attempt === 3) {
-              throw new ServiceUnavailableException({
-                error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
-                message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
-              });
-            }
-            continue;
-          }
-          throw resErr;
-        }
-      }
-
-      if (!slipNumber || !reservationId) {
-        throw new ServiceUnavailableException({
-          error: 'SLIP_NUMBER_RESERVATION_FAILED',
-          message: 'Failed to reserve an official slip number.',
-        });
-      }
-
-      const hexA = Math.random().toString(16).substring(2, 6).toUpperCase();
-      const hexB = Math.random().toString(16).substring(2, 6).toUpperCase();
-      const securityHash = `PV-SEC-${hexA}-${hexB}-${Date.now().toString().slice(-4)}`;
-      const verificationToken = crypto.randomBytes(32).toString('base64url');
-      const qrTarget = `${verifyOrigin}/verify/${verificationToken}`;
-
-      const plotNumber = booking.plot.plotNumber;
-      const blockName = booking.plot.block?.name || booking.plot.blockId;
-      const cnicDigits = (customer.cnic || '').replace(/\D/g, '');
-      const cnicLast4Snapshot = cnicDigits.length >= 4 ? cnicDigits.slice(-4) : (cnicDigits || null);
-      const issuedByName = stripRoleFromOfficerName(session.fullName || session.username || null) || null;
-      const issuedByAdminId = session.adminId || session.username || null;
-
-      const isBalloon = dto.amount > minAmount;
-      const paymentKind = isBalloon ? 'balloon' : 'regular';
-      const depositoryBank = dto.paymentMethod === 'cash' ? 'Cash Counter / Society Desk' : (dto.bankName?.trim() || 'Bank');
-      const txnRef = dto.transactionRef?.trim() || (dto.paymentMethod === 'cash' ? `CASH-${Date.now().toString().slice(-6)}` : `MANUAL-${Date.now().toString().slice(-6)}`);
-
-      // 6. Create Verified ReceiptSubmission
-      const createdReceipt = await tx.receiptSubmission.create({
-        data: {
-          customerId: customer.id,
-          bookingId: booking.id,
-          paymentRecordId: firstUnpaidBill.id,
-          amount: dto.amount,
-          depositoryBank,
-          transactionRef: txnRef,
-          paymentDate: new Date(dto.paymentDate),
-          status: 'verified',
-          paymentKind,
-          receiptFileUrl: dto.receiptFileUrl || null,
-          previewData: { allocations: engineResult.allocations as any },
-          verifiedByAdminId: issuedByAdminId,
-          verifiedAt: now,
-          slipNumber,
-          slipNumberFormatVersion: formatVersion,
-          securityHash,
-          verificationToken,
-          qrTarget,
-          memberNameSnapshot: customer.fullName,
-          membershipNumberSnapshot: customer.membershipNo,
-          cnicLast4Snapshot,
-          plotNumberSnapshot: plotNumber,
-          blockNameSnapshot: blockName,
-          amountSnapshot: dto.amount,
-          paymentDateSnapshot: new Date(dto.paymentDate),
-          paymentRecordIdSnapshot: firstUnpaidBill.id,
-          issuedByNameSnapshot: issuedByName,
-          issuedAtSnapshot: now,
-        },
-      });
-
-      // Update reservation receiptId
-      await tx.receiptNumberReservation.update({
-        where: { id: reservationId },
-        data: { receiptId: createdReceipt.id, status: 'CONSUMED' },
-      });
-
-      // 7. HMAC signing
-      const canonicalString = buildReceiptCanonicalString({
-        receiptId: createdReceipt.id,
-        slipNumber,
-        memberId: customer.id,
-        memberName: customer.fullName,
-        membershipNumber: customer.membershipNo,
-        amount: dto.amount,
-        paymentDate: dto.paymentDate,
-        plotId: booking.plot.id,
-        plotNumber,
-        paymentRecordId: firstUnpaidBill.id,
-        issuedByAdminId,
-        issuedByName,
-        issuedAt: now,
-      });
-
-      const integrityHash = computeReceiptHmac(canonicalString, hmacSecret);
-      const hashKeyVersion = 1;
-
-      await tx.receiptSubmission.update({
-        where: { id: createdReceipt.id },
-        data: { integrityHash, hashKeyVersion },
-      });
-
-      // 8. Record PaymentAllocations & update PaymentRecords
-      const allocationsToInsert = engineResult.allocations.map((alloc) => ({
-        id: crypto.randomUUID ? crypto.randomUUID() : `alloc-${createdReceipt.id}-${alloc.paymentRecordId}-${Date.now()}`,
-        receiptId: createdReceipt.id,
-        paymentRecordId: alloc.paymentRecordId,
-        amountApplied: alloc.amountApplied,
-        allocationType: alloc.allocationType,
-      }));
-
-      await tx.paymentAllocation.createMany({
-        data: allocationsToInsert,
-      });
-
-      // Update affected bills
-      const paymentMap = new Map(pendingPayments.map((p) => [p.id, p]));
-      for (const alloc of engineResult.allocations) {
-        const curPr = paymentMap.get(alloc.paymentRecordId);
-        if (curPr) {
-          const newPaidAmount = Number(curPr.paidAmount || 0) + alloc.amountApplied;
-          const isFullyPaid = newPaidAmount >= Number(curPr.amount);
-          const newStatus = isFullyPaid ? 'paid' : 'partially_paid';
-
-          await tx.paymentRecord.update({
-            where: { id: curPr.id },
-            data: {
-              paidAmount: newPaidAmount,
-              status: newStatus,
-              paidDate: curPr.paidDate ?? new Date(dto.paymentDate),
-              transactionRef: curPr.transactionRef ?? txnRef,
-            },
-          });
-        }
-      }
-
-      // 9. Allotment Check (Rule D2)
-      // Allots the plot when down payment, all monthly, all bi-annual, and possession are fully paid!
-      const plotPromoted = await maybeAllotIfFullyPaid(
-        tx,
-        booking.id,
-        session.adminId || session.username || 'system',
-      );
-
-      if (plotPromoted && booking.plot) {
-        await tx.auditEntry.create({
-          data: {
-            actorId: session.adminId || session.username,
-            actorName: session.fullName || session.username,
-            actorRole: session.role,
-            action: 'PLOT_STATUS_CHANGED',
-            entityType: 'plot',
-            entityId: booking.plot.id,
-            details: `Plot ${booking.plot.plotNumber} auto-promoted from booked to allotted — full payment cleared via manual payment slip ${slipNumber}`,
-            oldValue: { status: 'booked' },
-            newValue: { status: 'allotted' },
-          },
-        });
-      }
-
-      // 10. Audit Entry
-      await tx.auditEntry.create({
-        data: {
-          actorId: session.adminId || session.username,
-          actorName: session.fullName || session.username,
-          actorRole: session.role,
-          action: 'RECEIPT_VERIFIED',
-          entityType: 'receipt',
-          entityId: createdReceipt.id,
-          details: `Manual payment recorded and verified: Slip #${slipNumber} for Member ${customer.fullName} (${customer.membershipNo}) - Plot ${plotNumber} - PKR ${Number(dto.amount).toLocaleString()}`,
-          newValue: {
-            slipNumber,
-            securityHash,
-            amount: dto.amount,
-            plotNumber,
-            paymentMethod: dto.paymentMethod,
-            verifiedBy: session.fullName || session.username,
-          },
-        },
-      });
-
-      // 11. Broadcast realtime event
-      if (this.realtime) {
-        this.realtime.broadcast('receipts', 'RECEIPT_VERIFIED', {
-          receiptId: createdReceipt.id,
-          slipNumber,
-          plotId: booking.plot.id,
-          customerId: customer.id,
-        });
-      }
-
-      // Return full receipt object
-      return {
-        ok: true,
-        receipt: {
-          ...createdReceipt,
-          integrityHash,
-          hashKeyVersion,
-          customerName: customer.fullName,
-          membershipNo: customer.membershipNo,
-          plotNumber,
-          blockName,
-          slip: {
-            slipNumber,
-            securityHash,
-            qrTarget,
-            integrityHash,
-            issuedByName,
-            issuedAt: now.toISOString(),
-          },
-          allocations: engineResult.allocations,
-        },
-      };
     });
+
+    if (!booking) {
+      throw new NotFoundException({
+        error: 'BOOKING_NOT_FOUND',
+        message: 'Active plot booking not found for this member.',
+      });
+    }
+
+    if (!isSuper) {
+      const assigned = session.assignedBlocks || [];
+      if (!booking.plot?.blockId || !assigned.includes(booking.plot.blockId)) {
+        throw new ForbiddenException({
+          error: 'FORBIDDEN_BLOCK',
+          message: 'You do not have administrative access to this plot block.',
+        });
+      }
+    }
+
+    // 4. Collect unpaid installments and calculate amount bounds
+    const installmentFeeTypes = ['plot_downpayment', 'plot_installment', 'plot_biannual', 'plot_possession'];
+    const dueStatuses = ['pending', 'overdue', 'partially_paid'];
+
+    const pendingPayments = booking.payments
+      .filter((p) => installmentFeeTypes.includes(p.feeType) && (dueStatuses.includes(p.status) || Number(p.paidAmount || 0) < Number(p.amount)))
+      .sort((a, b) => {
+        if (a.feeType === 'plot_downpayment' && b.feeType !== 'plot_downpayment') return -1;
+        if (b.feeType === 'plot_downpayment' && a.feeType !== 'plot_downpayment') return 1;
+        if (a.feeType === 'plot_possession' && b.feeType !== 'plot_possession') return 1;
+        if (b.feeType === 'plot_possession' && a.feeType !== 'plot_possession') return -1;
+        const timeA = a.dueDate ? new Date(a.dueDate).getTime() : 0;
+        const timeB = b.dueDate ? new Date(b.dueDate).getTime() : 0;
+        if (timeA !== timeB) return timeA - timeB;
+        return (a.installmentNumber || 0) - (b.installmentNumber || 0);
+      });
+
+    if (pendingPayments.length === 0) {
+      throw new BadRequestException({
+        error: 'NO_OUTSTANDING_PAYMENTS',
+        message: 'This plot has no remaining unpaid installments or balance due.',
+      });
+    }
+
+    const paymentRows: PaymentRecordRow[] = pendingPayments.map((p) => ({
+      id: p.id,
+      installmentNumber: p.installmentNumber,
+      dueDate: p.dueDate ? new Date(p.dueDate) : null,
+      amount: Number(p.amount),
+      paidAmount: Number(p.paidAmount || 0),
+      status: p.status,
+    }));
+
+    const totalOutstanding = paymentRows.reduce((sum, r) => sum + (r.amount - r.paidAmount), 0);
+    const firstUnpaidBill = paymentRows[0];
+    const minAmount = firstUnpaidBill.amount - firstUnpaidBill.paidAmount;
+
+    if (dto.amount < minAmount) {
+      throw new BadRequestException({
+        error: 'AMOUNT_BELOW_MINIMUM',
+        message: `The minimum amount is the current unpaid installment of PKR ${minAmount.toLocaleString()}.`,
+      });
+    }
+
+    if (dto.amount > totalOutstanding) {
+      throw new BadRequestException({
+        error: 'AMOUNT_EXCEEDS_BALANCE',
+        message: `Amount exceeds the total remaining balance on the plot (PKR ${totalOutstanding.toLocaleString()}).`,
+      });
+    }
+
+    // Shared balloon allocation engine
+    const engineResult = allocateBalloon(dto.amount, paymentRows);
+    if (engineResult.error) {
+      throw new BadRequestException({
+        error: 'ALLOCATION_ENGINE_ERROR',
+        message: engineResult.error,
+      });
+    }
+
+    const isBalloon = dto.amount > minAmount;
+    const paymentKind = isBalloon ? 'balloon' : 'regular';
+    const depositoryBank = dto.paymentMethod === 'cash' ? 'Cash Counter / Society Desk' : (dto.bankName?.trim() || 'Bank');
+    const txnRef = dto.transactionRef?.trim() || (dto.paymentMethod === 'cash' ? `CASH-${Date.now().toString().slice(-6)}` : `MANUAL-${Date.now().toString().slice(-6)}`);
+
+    // Deterministic receipt ID derived from cleanIdempotencyKey
+    const receiptHash = crypto.createHash('sha256').update(cleanIdempotencyKey).digest('hex').substring(0, 16);
+    const receiptId = `rcpt-man-${receiptHash}`;
+
+    // Create or find pending ReceiptSubmission record
+    await this.prisma.withScopedSession(session, async (tx) => {
+      const existing = await tx.receiptSubmission.findUnique({
+        where: { id: receiptId },
+      });
+      if (!existing) {
+        await tx.receiptSubmission.create({
+          data: {
+            id: receiptId,
+            customerId: customer.id,
+            bookingId: booking.id,
+            paymentRecordId: firstUnpaidBill.id,
+            amount: dto.amount,
+            depositoryBank,
+            transactionRef: txnRef,
+            paymentDate: new Date(dto.paymentDate),
+            status: 'pending',
+            paymentKind,
+            receiptFileUrl: dto.receiptFileUrl || '',
+            previewData: { allocations: engineResult.allocations as any },
+          },
+        });
+      }
+    });
+
+    // Reuse the canonical verification path: verifyReceipt
+    // Reuses slip number reservation, HMAC signing, allocation writing, Rule D2 allotment, and audit logging
+    const notes = dto.notes ? `[Manual Payment Desk - ${dto.paymentMethod.toUpperCase()}] ${dto.notes}` : `[Manual Payment Desk - ${dto.paymentMethod.toUpperCase()}]`;
+    return await this.verifyReceipt(
+      receiptId,
+      {
+        notes,
+        confirmPreviewDrift: true,
+      },
+      session,
+      cleanIdempotencyKey,
+    );
   }
 }
 

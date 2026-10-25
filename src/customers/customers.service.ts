@@ -499,7 +499,7 @@ export class CustomersService {
       const hasAccess = customer.bookings.some((b) =>
         session.assignedBlocks.includes(b.plot.blockId),
       );
-      if (!hasAccess && customer.registrationStatus !== 'minimal') {
+      if (!hasAccess) {
         throw new ForbiddenException({
           reason: 'OUT_OF_SCOPE',
           message: 'You do not have access to this customer',
@@ -531,13 +531,14 @@ export class CustomersService {
    */
   async searchForPicker(session: any, query: string) {
     const isSuper = session.role === 'super_admin';
-    const canBookOrReserve = Boolean(
+    const canAccess = Boolean(
       session.permissions?.can_book ||
       session.permissions?.can_reserve ||
       session.permissions?.can_create_customer ||
-      session.permissions?.can_view_customers
+      session.permissions?.can_view_customers ||
+      session.permissions?.can_verify_receipts
     );
-    if (!isSuper && !canBookOrReserve) {
+    if (!isSuper && !canAccess) {
       throw new ForbiddenException({
         error: 'FORBIDDEN',
         message: 'You do not have permission to access customer search.',
@@ -576,6 +577,18 @@ export class CustomersService {
 
     const whereClause: any = {
       OR: orConditions,
+      ...(!isSuper
+        ? {
+            bookings: {
+              some: {
+                status: { notIn: ['cancelled', 'released', 'void'] },
+                plot: {
+                  blockId: { in: session.assignedBlocks || [] },
+                },
+              },
+            },
+          }
+        : {}),
     };
 
     return await this.prisma.withScopedSession(session, async (tx) => {
@@ -599,6 +612,7 @@ export class CustomersService {
               status: { notIn: ['cancelled', 'released', 'void'] },
               plot: {
                 status: { in: [PlotStatus.booked, PlotStatus.allotted] },
+                ...(!isSuper ? { blockId: { in: session.assignedBlocks || [] } } : {}),
               },
             },
             select: {
