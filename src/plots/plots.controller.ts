@@ -55,8 +55,14 @@ export class PlotsController {
     @CurrentSession() session: any,
   ) {
     if (session.role !== 'super_admin') {
-      const hasWrite = Boolean(session.permissions?.can_reserve && session.permissions?.can_book);
-      if (!hasWrite) {
+      const reason = dto?.reason || 'book';
+      const hasPermission =
+        reason === 'reserve'
+          ? Boolean(session.permissions?.can_reserve)
+          : reason === 'book'
+          ? Boolean(session.permissions?.can_book)
+          : Boolean(session.permissions?.can_reserve || session.permissions?.can_book);
+      if (!hasPermission) {
         throw new ForbiddenException({
           reason: 'PERMISSION_DENIED',
           message: 'You do not have permission to lock plots for reservation or booking.',

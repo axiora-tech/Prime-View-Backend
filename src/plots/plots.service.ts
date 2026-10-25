@@ -284,12 +284,21 @@ export class PlotsService {
           isAdjustment: false,
           category: { not: 'amenity' },
           status: { notIn: [PlotStatus.booked, PlotStatus.allotted, PlotStatus.disputed] },
-          lockReason: { not: 'booking_request_pending' },
-          OR: [
-            { lockedBy: null },
-            { lockedBy: session.adminId },
-            { lockedAt: null },
-            { lockedAt: { lt: expiryThreshold } },
+          AND: [
+            {
+              OR: [
+                { lockReason: null },
+                { lockReason: { not: 'booking_request_pending' } },
+              ],
+            },
+            {
+              OR: [
+                { lockedBy: null },
+                { lockedBy: session.adminId },
+                { lockedAt: null },
+                { lockedAt: { lt: expiryThreshold } },
+              ],
+            },
           ],
         },
         data: {

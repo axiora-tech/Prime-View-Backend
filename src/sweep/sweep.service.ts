@@ -87,7 +87,10 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
           where: {
             lockedBy: { not: null },
             lockedAt: { lt: plotLockExpiryThreshold },
-            lockReason: { not: 'booking_request_pending' },
+            OR: [
+              { lockReason: null },
+              { lockReason: { not: 'booking_request_pending' } },
+            ],
           },
         });
 
