@@ -398,7 +398,33 @@ async function main() {
       scheduleVersion: 2,
     });
 
-    const paymentChunkBookings = 100; // 100 bookings * 48 rows = 4,800 payment records per batch
+    async function executeWithRetry<T>(fn: () => Promise<T>, retries = 5, delayMs = 1500): Promise<T> {
+      let lastErr: any;
+      for (let attempt = 1; attempt <= retries; attempt++) {
+        try {
+          return await fn();
+        } catch (err: any) {
+          lastErr = err;
+          const isTransient =
+            err?.message?.includes('closed the connection') ||
+            err?.message?.includes('ConnectionReset') ||
+            err?.message?.includes('10054') ||
+            err?.message?.includes('P1001') ||
+            err?.message?.includes('P2024') ||
+            err?.message?.includes('timeout') ||
+            err?.code === 'P1001' ||
+            err?.code === 'P2024';
+          if (isTransient && attempt < retries) {
+            await new Promise((res) => setTimeout(res, delayMs * attempt));
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw lastErr;
+    }
+
+    const paymentChunkBookings = 20; // 20 bookings * 48 rows = 960 payment records per batch (safe for pooler)
     let totalPaymentsCreated = 0;
 
     for (let i = 0; i < totalBookings; i += paymentChunkBookings) {
@@ -426,13 +452,15 @@ async function main() {
         }
       }
 
-      await prisma.paymentRecord.createMany({
-        data: paymentBatch,
-        skipDuplicates: true,
-      });
+      await executeWithRetry(() =>
+        prisma.paymentRecord.createMany({
+          data: paymentBatch,
+          skipDuplicates: true,
+        })
+      );
 
       totalPaymentsCreated += paymentBatch.length;
-      if (totalPaymentsCreated % 50000 === 0 || totalPaymentsCreated === totalBookings * 48) {
+      if (totalPaymentsCreated % 25000 === 0 || totalPaymentsCreated === totalBookings * 48) {
         console.log(`Inserted ${totalPaymentsCreated} / ${totalBookings * 48} synthetic payment rows...`);
       }
     }
@@ -475,10 +503,12 @@ async function main() {
         });
       }
 
-      await prisma.receiptSubmission.createMany({
-        data: receiptBatch,
-        skipDuplicates: true,
-      });
+      await executeWithRetry(() =>
+        prisma.receiptSubmission.createMany({
+          data: receiptBatch,
+          skipDuplicates: true,
+        })
+      );
     }
 
     console.log('Synthetic staging seed completed successfully!');
