@@ -25,11 +25,13 @@ if (fs.existsSync(envPath)) {
 
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { ValidationPipe } from '@nestjs/common';
+import { ValidationPipe, Logger } from '@nestjs/common';
 import { AppModule } from './app.module';
 import { TypedErrorFilter } from './common/filters/typed-error.filter';
+import { parseTrustProxyHops } from './common/proxy/proxy-trust.config';
 
 async function bootstrap() {
+  const bootstrapLogger = new Logger('Bootstrap');
   // Production JWT secret verification - refuse to boot on missing or known placeholder secrets
   const isProd = process.env.NODE_ENV === 'production';
   const jwtSecret = process.env.JWT_SECRET;
@@ -52,6 +54,13 @@ async function bootstrap() {
   }
 
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
+
+  // Configure Express proxy trust with strictly validated numeric hop count (e.g. Railway edge proxy hop = 1)
+  // Client -> Railway / Edge Reverse Proxy (Hop 1) -> Express Application Container
+  const proxyHops = parseTrustProxyHops(process.env.TRUST_PROXY_HOPS, 1);
+  app.set('trust proxy', proxyHops);
+  bootstrapLogger.log(`[ProxyConfig] Express trust proxy configured with hop count: ${proxyHops}`);
+
   app.useBodyParser('json', { limit: '15mb' });
   app.useBodyParser('urlencoded', { extended: true, limit: '15mb' });
 
