@@ -1,4 +1,4 @@
-import { Injectable, OnModuleInit, OnModuleDestroy, ForbiddenException } from '@nestjs/common';
+import { Injectable, OnModuleInit, OnModuleDestroy, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaClient, Prisma } from '@prisma/client';
 
 export interface ScopedSession {
@@ -23,10 +23,10 @@ export interface ScopedSession {
  */
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
-  constructor(options?: Prisma.PrismaClientOptions) {
+  constructor(@Optional() options?: Prisma.PrismaClientOptions) {
     super({
       log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
-      ...options,
+      ...(options || {}),
     });
   }
 
