@@ -265,20 +265,12 @@ export class CustomersService {
     const skip = (page - 1) * pageSize;
 
     return this.prisma.withScopedSession(session, async (tx) => {
-      const total = await tx.customer.count({ where: whereClause });
-      if (total === 0) {
-        return {
-          customers: [],
-          total: 0,
-          page,
-          pageSize,
-        };
-      }
-
-      const customers = await tx.customer.findMany({
-        where: whereClause,
-        skip,
-        take: pageSize,
+      const [total, customers] = await Promise.all([
+        tx.customer.count({ where: whereClause }),
+        tx.customer.findMany({
+          where: whereClause,
+          skip,
+          take: pageSize,
         select: {
           id: true,
           membershipNo: true,
@@ -338,7 +330,17 @@ export class CustomersService {
           }
         },
         orderBy: { createdDate: 'desc' },
-      });
+      }),
+    ]);
+
+      if (total === 0 || customers.length === 0) {
+        return {
+          customers: [],
+          total,
+          page,
+          pageSize,
+        };
+      }
 
       const accessibleBookingIds: string[] = [];
       for (const c of customers) {

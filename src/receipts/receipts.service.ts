@@ -781,64 +781,61 @@ export class ReceiptsService {
       });
 
       const adminIds = [...new Set(receipts.map((r) => r.verifiedByAdminId).filter(Boolean))] as string[];
-      let adminMap = new Map<string, { fullName: string; username: string }>();
-      if (adminIds.length > 0) {
-        const admins = await tx.adminUser.findMany({
-          where: { id: { in: adminIds } },
-          select: { id: true, fullName: true, username: true },
-        });
-        admins.forEach((a) => adminMap.set(a.id, a));
-      }
-
       const bookingIds = [...new Set(receipts.map((r) => r.bookingId).filter(Boolean))] as string[];
-      let bookingMap = new Map<string, any>();
-      if (bookingIds.length > 0) {
-        const bookings = await tx.booking.findMany({
-          where: { id: { in: bookingIds } },
-          select: {
-            id: true,
-            paymentType: true,
-            plot: {
+      const paymentRecordIds = [...new Set(receipts.map((r) => r.paymentRecordId).filter(Boolean) as string[])];
+      const receiptIds = receipts.map((r) => r.id);
+
+      const [admins, bookings, paymentRecords, photos] = await Promise.all([
+        adminIds.length > 0
+          ? tx.adminUser.findMany({
+              where: { id: { in: adminIds } },
+              select: { id: true, fullName: true, username: true },
+            })
+          : Promise.resolve([]),
+        bookingIds.length > 0
+          ? tx.booking.findMany({
+              where: { id: { in: bookingIds } },
               select: {
                 id: true,
-                plotNumber: true,
-                size: true,
-                category: true,
-                blockId: true,
-                block: {
-                  select: { name: true },
+                paymentType: true,
+                plot: {
+                  select: {
+                    id: true,
+                    plotNumber: true,
+                    size: true,
+                    category: true,
+                    blockId: true,
+                    block: {
+                      select: { name: true },
+                    },
+                  },
                 },
               },
-            },
-          },
-        });
-        bookingMap = new Map(bookings.map((b) => [b.id, b]));
-      }
+            })
+          : Promise.resolve([]),
+        paymentRecordIds.length > 0
+          ? tx.paymentRecord.findMany({
+              where: { id: { in: paymentRecordIds } },
+              select: {
+                id: true,
+                feeType: true,
+                installmentNumber: true,
+              },
+            })
+          : Promise.resolve([]),
+        receiptIds.length > 0
+          ? tx.$queryRaw<Array<{ id: string; hasPhoto: boolean }>>`
+              SELECT id, (pg_column_size("receiptFileUrl") > 1) AS "hasPhoto"
+              FROM "ReceiptSubmission"
+              WHERE id IN (${Prisma.join(receiptIds)})
+            `
+          : Promise.resolve([]),
+      ]);
 
-      const paymentRecordIds = [...new Set(receipts.map((r) => r.paymentRecordId).filter(Boolean) as string[])];
-      let paymentRecordMap = new Map<string, any>();
-      if (paymentRecordIds.length > 0) {
-        const paymentRecords = await tx.paymentRecord.findMany({
-          where: { id: { in: paymentRecordIds } },
-          select: {
-            id: true,
-            feeType: true,
-            installmentNumber: true,
-          },
-        });
-        paymentRecordMap = new Map(paymentRecords.map((p) => [p.id, p]));
-      }
-
-      const receiptIds = receipts.map((r) => r.id);
-      let photoMap = new Map<string, boolean>();
-      if (receiptIds.length > 0) {
-        const photos = await tx.$queryRaw<Array<{ id: string; hasPhoto: boolean }>>`
-          SELECT id, (pg_column_size("receiptFileUrl") > 1) AS "hasPhoto"
-          FROM "ReceiptSubmission"
-          WHERE id IN (${Prisma.join(receiptIds)})
-        `;
-        photoMap = new Map(photos.map((p) => [p.id, Boolean(p.hasPhoto)]));
-      }
+      const adminMap = new Map<string, { fullName: string; username: string }>(admins.map((a) => [a.id, a]));
+      const bookingMap = new Map(bookings.map((b) => [b.id, b]));
+      const paymentRecordMap = new Map(paymentRecords.map((p) => [p.id, p]));
+      const photoMap = new Map((photos as any[]).map((p) => [p.id, Boolean(p.hasPhoto)]));
 
       return receipts.map((r) => {
         const booking = bookingMap.get(r.bookingId);
@@ -921,61 +918,65 @@ export class ReceiptsService {
       });
 
       const receiptIds = receipts.map((r) => r.id);
-      let photoMap = new Map<string, { hasPhoto: boolean; receiptFileUrl: string | null }>();
-      if (receiptIds.length > 0) {
-        const photos = await tx.$queryRaw<Array<{ id: string; hasPhoto: boolean; receiptFileUrl: string | null }>>`
-          SELECT id,
-                 (pg_column_size("receiptFileUrl") > 1) AS "hasPhoto",
-                 CASE
-                   WHEN pg_column_size("receiptFileUrl") > 18 THEN "receiptFileUrl"
-                   ELSE NULL
-                 END AS "receiptFileUrl"
-          FROM "ReceiptSubmission"
-          WHERE id IN (${Prisma.join(receiptIds)})
-        `;
-        photoMap = new Map(
-          photos.map((p) => {
-            let key = p.receiptFileUrl;
-            if (key && (key.startsWith('data:') || key.startsWith('blob:'))) {
-              key = null;
-            }
-            return [p.id, { hasPhoto: Boolean(p.hasPhoto), receiptFileUrl: key }];
-          })
-        );
-      }
-
       const adminIds = [...new Set(receipts.map((r) => r.verifiedByAdminId).filter(Boolean))] as string[];
-      let adminMap = new Map<string, { fullName: string; username: string }>();
-      if (adminIds.length > 0) {
-        const admins = await tx.adminUser.findMany({
-          where: { id: { in: adminIds } },
-          select: { id: true, fullName: true, username: true },
-        });
-        admins.forEach((a) => adminMap.set(a.id, a));
-      }
-
       const bookingIds = [...new Set(receipts.map((r) => r.bookingId).filter(Boolean))];
-      const bookings = await tx.booking.findMany({
-        where: { id: { in: bookingIds } },
-        include: { plot: { include: { block: true } } },
-      });
-      const bookingMap = new Map(bookings.map((b) => [b.id, b]));
-
       const paymentRecordIds = [...new Set(receipts.map((r) => r.paymentRecordId).filter(Boolean) as string[])];
-      const paymentRecords = await tx.paymentRecord.findMany({
-        where: { id: { in: paymentRecordIds } },
-      });
-      const paymentRecordMap = new Map(paymentRecords.map((p) => [p.id, p]));
 
-      const allocations = await tx.paymentAllocation.findMany({
-        where: { receiptId: { in: receiptIds } },
-        select: {
-          receiptId: true,
-          paymentRecordId: true,
-          amountApplied: true,
-          allocationType: true,
-        },
-      });
+      const [photos, admins, bookings, paymentRecords, allocations] = await Promise.all([
+        receiptIds.length > 0
+          ? tx.$queryRaw<Array<{ id: string; hasPhoto: boolean; receiptFileUrl: string | null }>>`
+              SELECT id,
+                     (pg_column_size("receiptFileUrl") > 1) AS "hasPhoto",
+                     CASE
+                       WHEN pg_column_size("receiptFileUrl") > 18 THEN "receiptFileUrl"
+                       ELSE NULL
+                     END AS "receiptFileUrl"
+              FROM "ReceiptSubmission"
+              WHERE id IN (${Prisma.join(receiptIds)})
+            `
+          : Promise.resolve([]),
+        adminIds.length > 0
+          ? tx.adminUser.findMany({
+              where: { id: { in: adminIds } },
+              select: { id: true, fullName: true, username: true },
+            })
+          : Promise.resolve([]),
+        bookingIds.length > 0
+          ? tx.booking.findMany({
+              where: { id: { in: bookingIds } },
+              include: { plot: { include: { block: true } } },
+            })
+          : Promise.resolve([]),
+        paymentRecordIds.length > 0
+          ? tx.paymentRecord.findMany({
+              where: { id: { in: paymentRecordIds } },
+            })
+          : Promise.resolve([]),
+        receiptIds.length > 0
+          ? tx.paymentAllocation.findMany({
+              where: { receiptId: { in: receiptIds } },
+              select: {
+                receiptId: true,
+                paymentRecordId: true,
+                amountApplied: true,
+                allocationType: true,
+              },
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const photoMap = new Map(
+        (photos as any[]).map((p) => {
+          let key = p.receiptFileUrl;
+          if (key && (key.startsWith('data:') || key.startsWith('blob:'))) {
+            key = null;
+          }
+          return [p.id, { hasPhoto: Boolean(p.hasPhoto), receiptFileUrl: key }];
+        })
+      );
+      const adminMap = new Map(admins.map((a) => [a.id, a]));
+      const bookingMap = new Map(bookings.map((b) => [b.id, b]));
+      const paymentRecordMap = new Map(paymentRecords.map((p) => [p.id, p]));
       const allocMap = new Map<string, any[]>();
       allocations.forEach((a) => {
         const list = allocMap.get(a.receiptId) || [];

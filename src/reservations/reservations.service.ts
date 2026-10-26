@@ -36,7 +36,7 @@ export class ReservationsService {
 
   async findAll(session: any, query: any) {
     const page = Math.max(1, parseInt(query.page || '1', 10));
-    const pageSize = 10;
+    const pageSize = Math.min(Math.max(1, parseInt(query.pageSize || '25', 10)), 100);
     const skip = (page - 1) * pageSize;
 
     return this.prisma.withScopedSession(session, async (tx) => {

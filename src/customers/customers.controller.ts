@@ -58,9 +58,9 @@ export class CustomersController {
     @Query('search') search?: string,
     @Query('status') status?: string,
   ) {
-    const limit = Math.min(parseInt(pageSize) || 10, 10);
+    const limit = Math.min(Math.max(1, parseInt(pageSize || '25', 10)), 100);
     return this.customersService.findAll(session, {
-      page: parseInt(page) || 1,
+      page: Math.max(1, parseInt(page || '1', 10)),
       pageSize: limit,
       search,
       status,
