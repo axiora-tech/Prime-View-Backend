@@ -13,7 +13,8 @@ import { ContentModule } from './content/content.module';
 import { ReceiptsModule } from './receipts/receipts.module';
 import { SweepModule } from './sweep/sweep.module';
 import { StorageModule } from './storage/storage.module';
-import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { AppThrottlerGuard } from './common/guards/app-throttler.guard';
 import { SalesModule } from './sales/sales.module';
 import { InventoryModule } from './inventory/inventory.module';
 import { HealthModule } from './health/health.module';
@@ -51,7 +52,7 @@ import { BookingRequestsModule } from './booking-requests/booking-requests.modul
     PrismaService,
     {
       provide: APP_GUARD,
-      useClass: ThrottlerGuard,
+      useClass: AppThrottlerGuard,
     },
   ],
 })

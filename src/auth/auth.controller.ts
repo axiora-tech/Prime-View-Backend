@@ -1,12 +1,14 @@
 import { Controller, Post, Body, Res } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { Throttle } from '@nestjs/throttler';
+import { AddressOnlyThrottle } from '../common/decorators/address-only-throttle.decorator';
 import type { Response } from 'express';
 
 @Controller('auth')
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
+  @AddressOnlyThrottle()
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('admin/login')
   async adminLogin(
@@ -26,6 +28,7 @@ export class AuthController {
     return result;
   }
 
+  @AddressOnlyThrottle()
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('member/login')
   async memberLogin(

@@ -25,12 +25,14 @@ import { CancelReceiptDto } from './dto/cancel-receipt.dto';
 import { RecordManualPaymentDto } from './dto/record-manual-payment.dto';
 import { Public } from '../auth/decorators/public.decorator';
 import { Throttle } from '@nestjs/throttler';
+import { AddressOnlyThrottle } from '../common/decorators/address-only-throttle.decorator';
 
 @Controller('receipts')
 @UseGuards(JwtAuthGuard, PermissionScopeGuard)
 export class ReceiptsController {
   constructor(private readonly receiptsService: ReceiptsService) {}
 
+  @Throttle({ default: { limit: 20, ttl: 900000 } })
   @Post()
   @HttpCode(HttpStatus.CREATED)
   async submitReceipt(
@@ -105,6 +107,7 @@ export class ReceiptsController {
     return this.receiptsService.getReceiptFile(id, session);
   }
 
+  @Throttle({ default: { limit: 120, ttl: 60000 } })
   @Post(':id/verify')
   @HttpCode(HttpStatus.OK)
   async verifyReceipt(
@@ -151,6 +154,7 @@ export class ReceiptsController {
   }
 
   @Public()
+  @AddressOnlyThrottle()
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Get('verify/:slipNumber')
   async publicVerifySlip(@Param('slipNumber') slipNumber: string) {
