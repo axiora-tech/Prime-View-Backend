@@ -23,13 +23,21 @@ const idempotentRetries = new Counter('idempotent_retries');
 const STAGING_API_URL = __ENV.STAGING_API_URL;
 const STAGING_DB_HOST = __ENV.STAGING_DB_HOST;
 const PRODUCTION_HOSTS = (__ENV.PRODUCTION_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+const LOADTEST_ADMIN_PASSWORD = __ENV.LOADTEST_ADMIN_PASSWORD;
+const LOADTEST_MEMBER_PASSWORD = __ENV.LOADTEST_MEMBER_PASSWORD;
 
 // STRICT PRE-FLIGHT SAFETY AUDIT
 function assertStagingSafety() {
-  if (!STAGING_API_URL || !STAGING_DB_HOST || PRODUCTION_HOSTS.length === 0) {
+  if (
+    !STAGING_API_URL ||
+    !STAGING_DB_HOST ||
+    PRODUCTION_HOSTS.length === 0 ||
+    !LOADTEST_ADMIN_PASSWORD ||
+    !LOADTEST_MEMBER_PASSWORD
+  ) {
     throw new Error(
       'FATAL: Load test aborted! Mandatory staging variables missing.\n' +
-      'Requires: STAGING_API_URL, STAGING_DB_HOST, PRODUCTION_HOSTS.'
+      'Requires: STAGING_API_URL, STAGING_DB_HOST, PRODUCTION_HOSTS, LOADTEST_ADMIN_PASSWORD, LOADTEST_MEMBER_PASSWORD.'
     );
   }
 
@@ -49,6 +57,26 @@ function assertStagingSafety() {
     if (dbHost === prodHost || dbHost.endsWith(`.${prodHost}`)) {
       throw new Error(`FATAL: STAGING_DB_HOST matches production host: ${dbHost}`);
     }
+  }
+
+  const isStagingApi =
+    stagingHost.includes('prime-view-backend-staging.onrender.com') ||
+    stagingHost.includes('staging') ||
+    stagingHost.includes('localhost') ||
+    stagingHost.includes('127.0.0.1');
+
+  const isStagingDb =
+    dbHost.includes('znanszbbasjfulcdipeo') ||
+    dbHost.includes('staging') ||
+    dbHost.includes('localhost') ||
+    dbHost.includes('127.0.0.1');
+
+  if (!isStagingApi) {
+    throw new Error(`FATAL: Refusing execution against non-staging host: ${stagingHost}`);
+  }
+
+  if (!isStagingDb) {
+    throw new Error(`FATAL: Refusing execution against non-staging database host: ${dbHost}`);
   }
 
   if (stagingHost.includes('primeview.pk') && !stagingHost.includes('staging')) {
@@ -136,7 +164,7 @@ function memberJourney(vuIndex) {
     // 1. Member Login
     const loginRes = http.post(
       `${STAGING_API_URL}/auth/member/login`,
-      JSON.stringify({ membershipNo, password: 'StagingTestPassword123!' }),
+      JSON.stringify({ membershipNo, password: LOADTEST_MEMBER_PASSWORD }),
       { headers }
     );
 
@@ -215,7 +243,7 @@ function adminJourney(vuIndex) {
     // 1. Admin Login
     const loginRes = http.post(
       `${STAGING_API_URL}/auth/admin/login`,
-      JSON.stringify({ username, password: 'StagingAdminPassword123!' }),
+      JSON.stringify({ username, password: LOADTEST_ADMIN_PASSWORD }),
       { headers }
     );
 

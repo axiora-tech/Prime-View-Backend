@@ -26,10 +26,6 @@ import {
 import { generateSchedule } from '../src/common/schedule-calculator';
 import * as bcrypt from 'bcrypt';
 
-// Pre-computed bcrypt hashes for load testing passwords
-const SYNTHETIC_ADMIN_PASSWORD_HASH = bcrypt.hashSync('StagingAdminPassword123!', 10);
-const SYNTHETIC_MEMBER_PASSWORD_HASH = bcrypt.hashSync('StagingTestPassword123!', 10);
-
 // Pre-flight safety check
 function assertStagingSafety() {
   const stagingApiUrl = process.env.STAGING_API_URL;
@@ -38,15 +34,24 @@ function assertStagingSafety() {
     .split(',')
     .map((h) => h.trim().toLowerCase())
     .filter(Boolean);
+  const adminPassword = process.env.LOADTEST_ADMIN_PASSWORD;
+  const memberPassword = process.env.LOADTEST_MEMBER_PASSWORD;
 
   if (!stagingApiUrl || !stagingDbHost || productionHosts.length === 0) {
     console.error('FATAL: Pre-flight safety check failed.');
     console.error('Required environment variables: STAGING_API_URL, STAGING_DB_HOST, PRODUCTION_HOSTS.');
     console.error('Example:');
-    console.error('  STAGING_API_URL=https://staging.primeview.pk/api');
-    console.error('  STAGING_DB_HOST=staging.db.primeview.pk');
+    console.error('  STAGING_API_URL=https://prime-view-backend-staging.onrender.com');
+    console.error('  STAGING_DB_HOST=db.znanszbbasjfulcdipeo.supabase.co');
     console.error('  PRODUCTION_HOSTS=api.primeview.pk,db.primeview.pk,primeview.pk');
     process.exit(1);
+  }
+
+  if (!process.argv.includes('--clean')) {
+    if (!adminPassword || !memberPassword) {
+      console.error('FATAL: LOADTEST_ADMIN_PASSWORD and LOADTEST_MEMBER_PASSWORD environment variables are required.');
+      process.exit(1);
+    }
   }
 
   const normalizedApiUrl = stagingApiUrl.toLowerCase();
@@ -64,11 +69,13 @@ function assertStagingSafety() {
   }
 
   const isStagingApi =
+    normalizedApiUrl.includes('prime-view-backend-staging.onrender.com') ||
     normalizedApiUrl.includes('staging') ||
     normalizedApiUrl.includes('localhost') ||
     normalizedApiUrl.includes('127.0.0.1') ||
     normalizedApiUrl.includes('test');
   const isStagingDb =
+    normalizedDbHost.includes('znanszbbasjfulcdipeo') ||
     normalizedDbHost.includes('staging') ||
     normalizedDbHost.includes('localhost') ||
     normalizedDbHost.includes('127.0.0.1') ||
@@ -89,11 +96,18 @@ function assertStagingSafety() {
     process.exit(1);
   }
 
-  console.log('Safety pre-flight check passed:');
-  console.log(`- Staging API URL: ${stagingApiUrl}`);
-  console.log(`- Staging DB Host: ${stagingDbHost}`);
-  console.log(`- Production match check: false`);
-  console.log(`- Staging isolation confirmed.`);
+  let apiHostOnly = '';
+  try {
+    const parsed = new URL(stagingApiUrl);
+    apiHostOnly = parsed.hostname;
+  } catch {
+    apiHostOnly = stagingApiUrl;
+  }
+
+  console.log(`Staging API host: ${apiHostOnly}`);
+  console.log(`Staging database host: ${stagingDbHost}`);
+  console.log(`Production match: false`);
+  console.log(`Safety check: passed`);
 }
 
 const isCleanMode = process.argv.includes('--clean');
@@ -182,6 +196,13 @@ async function main() {
     console.log(`Starting deterministic synthetic staging seed...`);
     console.log(`Scale: ${totalAdmins} admins, ${totalMembers} members, 7 blocks, ${totalBookings} bookings, ~${totalBookings * 48} payments, ${totalPendingReceipts} receipts.`);
 
+    const adminPasswordHash = process.env.LOADTEST_ADMIN_PASSWORD
+      ? bcrypt.hashSync(process.env.LOADTEST_ADMIN_PASSWORD, 10)
+      : '';
+    const memberPasswordHash = process.env.LOADTEST_MEMBER_PASSWORD
+      ? bcrypt.hashSync(process.env.LOADTEST_MEMBER_PASSWORD, 10)
+      : '';
+
     // 1. Seed 7 Blocks
     console.log('Seeding 7 synthetic blocks...');
     for (const block of SYNTHETIC_BLOCKS) {
@@ -203,7 +224,7 @@ async function main() {
           id: `synth-admin-${idStr}`,
           username: `loadtest.admin.${idStr}`,
           email: `loadtest.admin.${idStr}@example.invalid`,
-          passwordHash: SYNTHETIC_ADMIN_PASSWORD_HASH,
+          passwordHash: adminPasswordHash,
           fullName: `LoadTest Admin ${idStr}`,
           role: j === 0 ? ('super_admin' as AdminRole) : ('sub_admin' as AdminRole),
           status: 'active',
@@ -239,7 +260,7 @@ async function main() {
           membershipNo: `PV-M-${idStr}`,
           registrationStatus: 'complete' as RegistrationStatus,
           accountStatus: 'active' as AccountStatus,
-          passwordHash: SYNTHETIC_MEMBER_PASSWORD_HASH,
+          passwordHash: memberPasswordHash,
           credentialsPending: false,
           termsAccepted: true,
         });
