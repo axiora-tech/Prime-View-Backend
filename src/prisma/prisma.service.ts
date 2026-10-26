@@ -9,8 +9,27 @@ export interface ScopedSession {
   source?: string;
 }
 
+/**
+ * PrismaService manages database connectivity for the NestJS application.
+ *
+ * Connection Pool & Free-Tier Configuration:
+ * - Runtime DATABASE_URL connects via Supabase transaction pooler (port 6543, pgbouncer/Supavisor).
+ * - Supabase Free Tier allows a maximum of 60 client connections to the pooler.
+ * - Railway Free Instance: Default connection_limit should be set to 5-10 per instance
+ *   (e.g., DATABASE_URL="postgresql://...?connection_limit=5&pool_timeout=15").
+ * - Setting connection_limit too high (> 20) exhausts pool slots during deployment rollovers or background sweeps.
+ * - P2024 timeouts occur when all connections are busy longer than pool_timeout; these are intercepted
+ *   by TypedErrorFilter and reported safely without leaking database URLs or credentials.
+ */
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
+  constructor(options?: Prisma.PrismaClientOptions) {
+    super({
+      log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+      ...options,
+    });
+  }
+
   async onModuleInit() {
     let attempts = 0;
     const maxAttempts = 3;

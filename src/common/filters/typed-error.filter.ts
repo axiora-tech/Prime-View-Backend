@@ -50,6 +50,20 @@ function containsRawError(text: string): boolean {
   return false;
 }
 
+function sanitizeForLogging(text: string): string {
+  if (!text) return '';
+  return text
+    // Redact postgres / database URLs with credentials
+    .replace(/postgres(?:ql)?:\/\/[^@\s]+@[^\s/]+/gi, 'postgresql://[REDACTED_USER:REDACTED_PASS]@[REDACTED_HOST]')
+    // Redact JWT tokens
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_JWT]')
+    // Redact Bearer tokens
+    .replace(/Bearer\s+[A-Za-z0-9_.-]+/gi, 'Bearer [REDACTED_TOKEN]')
+    // Redact password fields in JSON or query params
+    .replace(/(?:password|pass|secret)=[^&\s]+/gi, 'password=[REDACTED]')
+    .replace(/"(?:password|pass|secret)"\s*:\s*"[^"]+"/gi, '"password": "[REDACTED]"');
+}
+
 @Catch()
 export class TypedErrorFilter implements ExceptionFilter {
   private readonly logger = new Logger(TypedErrorFilter.name);
@@ -58,11 +72,25 @@ export class TypedErrorFilter implements ExceptionFilter {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
 
-    // Log the real error on the server only
+    const prismaCode = (exception as any)?.code;
+
+    // Explicit P2024 Connection Pool Timeout Observability
+    if (prismaCode === 'P2024') {
+      this.logger.error(
+        '[Prisma Observability] Connection pool timeout (P2024): All Supabase pool connections are occupied. Query timed out waiting for connection slot.',
+      );
+      return response.status(HttpStatus.SERVICE_UNAVAILABLE).json({
+        message: 'The service is temporarily under heavy load. Please try again shortly.',
+      });
+    }
+
+    // Credential-safe server-side error logging
     if (exception instanceof Error) {
-      this.logger.error(`Unhandled Exception: ${exception.message}`, exception.stack);
+      const sanitizedMsg = sanitizeForLogging(exception.message);
+      const sanitizedStack = sanitizeForLogging(exception.stack || '');
+      this.logger.error(`Unhandled Exception: ${sanitizedMsg}`, sanitizedStack);
     } else {
-      this.logger.error('Unhandled Exception:', exception);
+      this.logger.error('Unhandled Exception:', sanitizeForLogging(String(exception)));
     }
 
     if (exception instanceof HttpException) {
