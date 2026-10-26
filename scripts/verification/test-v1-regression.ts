@@ -11,7 +11,7 @@ function assert(condition: boolean, msg: string) {
  * Exact baseline implementation of generateFixedSchedule extracted verbatim from old commit:
  * git show 1ec0ddb:src/common/schedule-calculator.ts
  */
-function baselineV1Generator(options: {
+export function baselineV1Generator(options: {
   plotPriceRupees: number;
   planYears: number;
   bookingDate: Date | string;
