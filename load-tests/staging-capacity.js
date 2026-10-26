@@ -128,14 +128,15 @@ export default function () {
 }
 
 function memberJourney(vuIndex) {
-  const memberEmail = `loadtest.member.${String(vuIndex).padStart(5, '0')}@example.invalid`;
+  const memberIndex = ((vuIndex - 1) % 10000) + 1;
+  const membershipNo = `PV-M-${String(memberIndex).padStart(5, '0')}`;
   const headers = { 'Content-Type': 'application/json' };
 
-  group('Member: Authentication & Profile', () => {
+  group('Member: Authentication & Portal', () => {
     // 1. Member Login
     const loginRes = http.post(
       `${STAGING_API_URL}/auth/member/login`,
-      JSON.stringify({ identifier: memberEmail, password: 'StagingTestPassword123!' }),
+      JSON.stringify({ membershipNo, password: 'StagingTestPassword123!' }),
       { headers }
     );
 
@@ -151,43 +152,41 @@ function memberJourney(vuIndex) {
       return;
     }
 
-    const token = loginRes.json('token');
+    const token = loginRes.json('access_token');
     const authHeaders = {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     };
 
-    // 2. Member Profile
-    const profileRes = http.get(`${STAGING_API_URL}/auth/member/profile`, { headers: authHeaders });
-    check(profileRes, { 'profile status is 200': (r) => r.status === 200 });
-
-    // 3. Member Plots
-    const plotsRes = http.get(`${STAGING_API_URL}/society-members/my-plots`, { headers: authHeaders });
+    // 2. Member Plots
+    const plotsRes = http.get(`${STAGING_API_URL}/me/plots`, { headers: authHeaders });
     check(plotsRes, { 'plots status is 200': (r) => r.status === 200 });
 
-    // 4. Member Payments
-    const paymentsRes = http.get(`${STAGING_API_URL}/payments/my-payments`, { headers: authHeaders });
+    // 3. Member Payments
+    const paymentsRes = http.get(`${STAGING_API_URL}/me/payments`, { headers: authHeaders });
     check(paymentsRes, { 'payments status is 200': (r) => r.status === 200 });
 
-    // 5. Member Receipts
-    const receiptsRes = http.get(`${STAGING_API_URL}/receipts/my-receipts?page=1&limit=25`, { headers: authHeaders });
+    // 4. Member Receipts
+    const receiptsRes = http.get(`${STAGING_API_URL}/receipts/me`, { headers: authHeaders });
     check(receiptsRes, { 'receipts status is 200': (r) => r.status === 200 });
 
-    // 6. Submit Synthetic Receipt
+    // 5. Submit Synthetic Receipt
+    const plotId = `synth-plot-${String(((vuIndex - 1) % 10417) + 1).padStart(5, '0')}`;
     const submitPayload = {
-      plotId: 'plot-synth-001',
+      plotId,
       paymentType: 'installment',
-      installmentNumber: 1,
-      amount: 15000,
+      paymentKind: 'regular',
+      installmentNumber: 3,
+      amount: 104167,
       depositoryBank: 'HBL',
       transactionRef: `SYNTH-TX-${vuIndex}-${Date.now()}`,
       paymentDate: new Date().toISOString(),
-      receiptFileUrl: SYNTHETIC_RECEIPT_IMAGE,
+      receiptFileUrl: 'https://staging-storage.primeview.invalid/synthetic-receipts/synth-receipt-test-image.jpg',
       receiptFileName: 'synthetic_receipt.jpg',
     };
 
     const submitRes = http.post(
-      `${STAGING_API_URL}/receipts/submit`,
+      `${STAGING_API_URL}/receipts`,
       JSON.stringify(submitPayload),
       { headers: authHeaders }
     );
@@ -198,24 +197,25 @@ function memberJourney(vuIndex) {
       if (submitRes.body && submitRes.body.includes('P2024')) p2024Errors.add(1);
     }
 
-    // 7. 30-Second Refresh with Randomized Jitter (+/- 2 seconds)
+    // 6. 30-Second Refresh with Randomized Jitter (+/- 2 seconds)
     const jitter = Math.random() * 4 - 2;
     sleep(30 + jitter);
 
     // Refresh after poll
-    http.get(`${STAGING_API_URL}/receipts/my-receipts?page=1&limit=25`, { headers: authHeaders });
+    http.get(`${STAGING_API_URL}/receipts/me`, { headers: authHeaders });
   });
 }
 
 function adminJourney(vuIndex) {
-  const adminEmail = `loadtest.admin.${String(vuIndex % 100).padStart(3, '0')}@example.invalid`;
+  const adminIndex = ((vuIndex - 1) % 100) + 1;
+  const username = `loadtest.admin.${String(adminIndex).padStart(3, '0')}`;
   const headers = { 'Content-Type': 'application/json' };
 
   group('Admin: Queue & Verifications', () => {
     // 1. Admin Login
     const loginRes = http.post(
       `${STAGING_API_URL}/auth/admin/login`,
-      JSON.stringify({ email: adminEmail, password: 'StagingAdminPassword123!' }),
+      JSON.stringify({ username, password: 'StagingAdminPassword123!' }),
       { headers }
     );
 
@@ -225,18 +225,18 @@ function adminJourney(vuIndex) {
       return;
     }
 
-    const token = loginRes.json('token');
+    const token = loginRes.json('access_token');
     const authHeaders = {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     };
 
     // 2. Receipts Queue
-    const queueRes = http.get(`${STAGING_API_URL}/receipts/admin/queue?page=1&limit=25&status=pending`, { headers: authHeaders });
+    const queueRes = http.get(`${STAGING_API_URL}/receipts?status=pending&page=1&pageSize=25`, { headers: authHeaders });
     check(queueRes, { 'admin queue status is 200': (r) => r.status === 200 });
 
     // 3. Customer Search (debounced 300ms simulation)
-    const searchRes = http.get(`${STAGING_API_URL}/customers?page=1&limit=25&q=Member`, { headers: authHeaders });
+    const searchRes = http.get(`${STAGING_API_URL}/customers?page=1&pageSize=25&search=Member`, { headers: authHeaders });
     check(searchRes, { 'customer search status is 200': (r) => r.status === 200 });
 
     // 4. Verify Receipt with Idempotency-Key
@@ -246,14 +246,15 @@ function adminJourney(vuIndex) {
       'Idempotency-Key': idempotencyKey,
     };
 
+    const receiptIndex = ((vuIndex - 1) % 3000) + 1;
+    const receiptId = `synth-rcpt-${String(receiptIndex).padStart(6, '0')}`;
+
     const verifyPayload = {
-      receiptId: `receipt-synth-${vuIndex}`,
-      action: 'verified',
-      adminNotes: 'Synthetic load test verification',
+      notes: 'Synthetic load test verification',
     };
 
     const verifyRes1 = http.post(
-      `${STAGING_API_URL}/receipts/admin/verify`,
+      `${STAGING_API_URL}/receipts/${receiptId}/verify`,
       JSON.stringify(verifyPayload),
       { headers: verifyHeaders }
     );
@@ -264,7 +265,7 @@ function adminJourney(vuIndex) {
 
     // 5. Repeat Verification with identical Idempotency-Key to test replay handling
     const verifyRes2 = http.post(
-      `${STAGING_API_URL}/receipts/admin/verify`,
+      `${STAGING_API_URL}/receipts/${receiptId}/verify`,
       JSON.stringify(verifyPayload),
       { headers: verifyHeaders }
     );
@@ -277,6 +278,7 @@ function adminJourney(vuIndex) {
     const jitter = Math.random() * 4 - 2;
     sleep(30 + jitter);
 
-    http.get(`${STAGING_API_URL}/receipts/admin/queue?page=1&limit=25&status=pending`, { headers: authHeaders });
+    http.get(`${STAGING_API_URL}/receipts?status=pending&page=1&pageSize=25`, { headers: authHeaders });
   });
 }
+

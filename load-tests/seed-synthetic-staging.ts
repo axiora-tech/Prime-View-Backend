@@ -24,6 +24,11 @@ import {
   ReceiptStatus,
 } from '@prisma/client';
 import { generateSchedule } from '../src/common/schedule-calculator';
+import * as bcrypt from 'bcrypt';
+
+// Pre-computed bcrypt hashes for load testing passwords
+const SYNTHETIC_ADMIN_PASSWORD_HASH = bcrypt.hashSync('StagingAdminPassword123!', 10);
+const SYNTHETIC_MEMBER_PASSWORD_HASH = bcrypt.hashSync('StagingTestPassword123!', 10);
 
 // Pre-flight safety check
 function assertStagingSafety() {
@@ -198,7 +203,7 @@ async function main() {
           id: `synth-admin-${idStr}`,
           username: `loadtest.admin.${idStr}`,
           email: `loadtest.admin.${idStr}@example.invalid`,
-          passwordHash: '$2b$10$e7V.fakeHashedPasswordForLoadTestingOnly1234567890',
+          passwordHash: SYNTHETIC_ADMIN_PASSWORD_HASH,
           fullName: `LoadTest Admin ${idStr}`,
           role: j === 0 ? ('super_admin' as AdminRole) : ('sub_admin' as AdminRole),
           status: 'active',
@@ -234,7 +239,7 @@ async function main() {
           membershipNo: `PV-M-${idStr}`,
           registrationStatus: 'complete' as RegistrationStatus,
           accountStatus: 'active' as AccountStatus,
-          passwordHash: '$2b$10$e7V.fakeHashedPasswordForLoadTestingOnly1234567890',
+          passwordHash: SYNTHETIC_MEMBER_PASSWORD_HASH,
           credentialsPending: false,
           termsAccepted: true,
         });
