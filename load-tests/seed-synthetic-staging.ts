@@ -25,6 +25,27 @@ import {
 } from '@prisma/client';
 import { generateSchedule } from '../src/common/schedule-calculator';
 import * as bcrypt from 'bcrypt';
+import * as fs from 'fs';
+import * as path from 'path';
+
+// Automatic zero-dependency .env.staging loader
+function loadStagingEnv() {
+  const stagingEnvPath = path.resolve(process.cwd(), '.env.staging');
+  if (fs.existsSync(stagingEnvPath)) {
+    const content = fs.readFileSync(stagingEnvPath, 'utf8');
+    for (const line of content.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx === -1) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      const val = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+      process.env[key] = val;
+    }
+  }
+}
+
+loadStagingEnv();
 
 // Pre-flight safety check
 function assertStagingSafety() {
@@ -36,6 +57,7 @@ function assertStagingSafety() {
     .filter(Boolean);
   const adminPassword = process.env.LOADTEST_ADMIN_PASSWORD;
   const memberPassword = process.env.LOADTEST_MEMBER_PASSWORD;
+  const dbUrl = process.env.DIRECT_URL || process.env.DATABASE_URL;
 
   if (!stagingApiUrl || !stagingDbHost || productionHosts.length === 0) {
     console.error('FATAL: Pre-flight safety check failed.');
@@ -54,6 +76,20 @@ function assertStagingSafety() {
     }
   }
 
+  if (!dbUrl) {
+    console.error('FATAL: DATABASE_URL or DIRECT_URL is required to connect to staging DB.');
+    process.exit(1);
+  }
+
+  let dbHostFromUrl = '';
+  try {
+    const parsed = new URL(dbUrl);
+    dbHostFromUrl = parsed.hostname.toLowerCase();
+  } catch {
+    console.error('FATAL: Invalid DATABASE_URL format.');
+    process.exit(1);
+  }
+
   const normalizedApiUrl = stagingApiUrl.toLowerCase();
   const normalizedDbHost = stagingDbHost.toLowerCase();
 
@@ -61,9 +97,13 @@ function assertStagingSafety() {
     if (
       normalizedDbHost === prodHost ||
       normalizedDbHost.endsWith(`.${prodHost}`) ||
-      normalizedApiUrl.includes(prodHost)
+      normalizedApiUrl.includes(prodHost) ||
+      dbHostFromUrl === prodHost ||
+      dbHostFromUrl.endsWith(`.${prodHost}`) ||
+      dbHostFromUrl.includes('northeast') ||
+      dbHostFromUrl.includes('nnuyccntmxhrkbbsnmwn')
     ) {
-      console.error(`FATAL: STAGING target matches production host "${prodHost}"! Aborting.`);
+      console.error(`FATAL: Target matches production host "${prodHost}"! Aborting.`);
       process.exit(1);
     }
   }
@@ -80,6 +120,12 @@ function assertStagingSafety() {
     normalizedDbHost.includes('localhost') ||
     normalizedDbHost.includes('127.0.0.1') ||
     normalizedDbHost.includes('test');
+  const isDbUrlStaging =
+    dbHostFromUrl.includes('znanszbbasjfulcdipeo') ||
+    dbHostFromUrl.includes('staging') ||
+    dbHostFromUrl.includes('localhost') ||
+    dbHostFromUrl.includes('127.0.0.1') ||
+    dbHostFromUrl.includes('test');
 
   if (!isStagingApi) {
     console.error(`FATAL: STAGING_API_URL "${stagingApiUrl}" is not recognized as staging! Aborting.`);
@@ -88,6 +134,11 @@ function assertStagingSafety() {
 
   if (!isStagingDb) {
     console.error(`FATAL: STAGING_DB_HOST "${stagingDbHost}" is not recognized as staging! Aborting.`);
+    process.exit(1);
+  }
+
+  if (!isDbUrlStaging) {
+    console.error(`FATAL: DATABASE_URL host "${dbHostFromUrl}" is not recognized as staging! Aborting.`);
     process.exit(1);
   }
 
