@@ -85,6 +85,17 @@ export function validateInstallmentParams(options: ValidateInstallmentOptions): 
   };
 }
 
+export const STANDARD_INSTALLMENT_PLAN = {
+  DOWN_PAYMENT_PERCENT: 25,
+  BIANNUAL_PERCENT: 28.8,
+  POSSESSION_PERCENT: 8,
+  MONTHLY_PERCENT: 38.2,
+  DOWN_PAYMENT_BP: 2500,
+  BIANNUAL_BP: 2880,
+  POSSESSION_BP: 800,
+  MONTHLY_BP: 3820,
+} as const;
+
 export function assertAuthorizedForCustomPercentages(
   session: any,
   downPaymentPercent?: number,
@@ -95,11 +106,11 @@ export function assertAuthorizedForCustomPercentages(
   const hasCustomDown =
     downPaymentPercent !== undefined &&
     downPaymentPercent !== null &&
-    Number(downPaymentPercent) !== 25;
+    Number(downPaymentPercent) !== STANDARD_INSTALLMENT_PLAN.DOWN_PAYMENT_PERCENT;
   const hasCustomBi =
     biannualPercent !== undefined &&
     biannualPercent !== null &&
-    Number(biannualPercent) !== 28.8;
+    Number(biannualPercent) !== STANDARD_INSTALLMENT_PLAN.BIANNUAL_PERCENT;
 
   if (!isSuperAdmin && (hasCustomDown || hasCustomBi)) {
     throw new ForbiddenException({

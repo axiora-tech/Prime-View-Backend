@@ -31,7 +31,7 @@ import { UpdateCustomerProfileDto } from './dto/update-customer-profile.dto';
 import { ChangeCustomerPasswordDto } from './dto/change-customer-password.dto';
 import { updatePlotStatus, maybeAllotIfFullyPaid } from '../plots/update-plot-status';
 import { generateSchedule } from '../common/schedule-calculator';
-import { assertAuthorizedForCustomPercentages } from '../common/installment-validation';
+import { assertAuthorizedForCustomPercentages, STANDARD_INSTALLMENT_PLAN } from '../common/installment-validation';
 
 @Injectable()
 export class CustomersService {
@@ -176,8 +176,8 @@ export class CustomersService {
     const rawYears = plan?.planYears ?? plan?.years ?? plan?.totalYears ?? 1;
     const planYears = Number(rawYears);
 
-    const downPaymentPercent = plan?.downPaymentPercent ?? 25;
-    const biannualPercent = plan?.biannualPercent ?? 28.8;
+    const downPaymentPercent = plan?.downPaymentPercent ?? STANDARD_INSTALLMENT_PLAN.DOWN_PAYMENT_PERCENT;
+    const biannualPercent = plan?.biannualPercent ?? STANDARD_INSTALLMENT_PLAN.BIANNUAL_PERCENT;
 
     const res = generateSchedule({
       plotPriceRupees: totalPrice,

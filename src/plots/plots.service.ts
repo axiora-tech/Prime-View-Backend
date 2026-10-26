@@ -18,7 +18,7 @@ import { GeneratedDocType, PaymentType, FeeType, PaymentStatus, ReservationStatu
 
 import { attachDisplayStatus } from './display-status';
 import { generateSchedule } from '../common/schedule-calculator';
-import { assertAuthorizedForCustomPercentages } from '../common/installment-validation';
+import { assertAuthorizedForCustomPercentages, STANDARD_INSTALLMENT_PLAN } from '../common/installment-validation';
 
 @Injectable()
 export class PlotsService {
@@ -957,8 +957,8 @@ export class PlotsService {
         const rawYears = plan?.planYears ?? plan?.years ?? (plan as any)?.totalYears ?? (dto as any)?.planYears ?? 1;
         const planYears = Number(rawYears);
 
-        const downPaymentPercent = plan?.downPaymentPercent ?? 25;
-        const biannualPercent = plan?.biannualPercent ?? 28.8;
+        const downPaymentPercent = plan?.downPaymentPercent ?? STANDARD_INSTALLMENT_PLAN.DOWN_PAYMENT_PERCENT;
+        const biannualPercent = plan?.biannualPercent ?? STANDARD_INSTALLMENT_PLAN.BIANNUAL_PERCENT;
 
         const scheduleResult = generateSchedule({
           plotPriceRupees: plotPriceNum,

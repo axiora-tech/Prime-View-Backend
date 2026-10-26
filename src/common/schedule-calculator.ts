@@ -1,5 +1,6 @@
 import { FeeType, PaymentStatus } from '@prisma/client';
-import { validateInstallmentParams } from './installment-validation';
+import { validateInstallmentParams, STANDARD_INSTALLMENT_PLAN } from './installment-validation';
+export { STANDARD_INSTALLMENT_PLAN };
 
 export interface ScheduleRow {
   seq: number;
@@ -194,8 +195,8 @@ function generateV2Schedule(options: GenerateScheduleOptions): ScheduleResult {
   } else {
     const validated = validateInstallmentParams({
       planYears,
-      downPaymentPercent: options.downPaymentPercent ?? 25,
-      biannualPercent: options.biannualPercent ?? 28.8,
+      downPaymentPercent: options.downPaymentPercent ?? STANDARD_INSTALLMENT_PLAN.DOWN_PAYMENT_PERCENT,
+      biannualPercent: options.biannualPercent ?? STANDARD_INSTALLMENT_PLAN.BIANNUAL_PERCENT,
     });
     downBp = validated.downBp;
     biBp = validated.biBp;
