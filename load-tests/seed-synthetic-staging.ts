@@ -82,9 +82,11 @@ function assertStagingSafety() {
   }
 
   let dbHostFromUrl = '';
+  let dbUserFromUrl = '';
   try {
     const parsed = new URL(dbUrl);
     dbHostFromUrl = parsed.hostname.toLowerCase();
+    dbUserFromUrl = decodeURIComponent(parsed.username || '').toLowerCase();
   } catch {
     console.error('FATAL: Invalid DATABASE_URL format.');
     process.exit(1);
@@ -101,7 +103,8 @@ function assertStagingSafety() {
       dbHostFromUrl === prodHost ||
       dbHostFromUrl.endsWith(`.${prodHost}`) ||
       dbHostFromUrl.includes('northeast') ||
-      dbHostFromUrl.includes('nnuyccntmxhrkbbsnmwn')
+      dbHostFromUrl.includes('nnuyccntmxhrkbbsnmwn') ||
+      dbUserFromUrl.includes('nnuyccntmxhrkbbsnmwn')
     ) {
       console.error(`FATAL: Target matches production host "${prodHost}"! Aborting.`);
       process.exit(1);
@@ -122,6 +125,8 @@ function assertStagingSafety() {
     normalizedDbHost.includes('test');
   const isDbUrlStaging =
     dbHostFromUrl.includes('znanszbbasjfulcdipeo') ||
+    dbUserFromUrl.includes('znanszbbasjfulcdipeo') ||
+    (dbHostFromUrl.includes('ap-southeast-1.pooler.supabase.com') && dbUserFromUrl.includes('znanszbbasjfulcdipeo')) ||
     dbHostFromUrl.includes('staging') ||
     dbHostFromUrl.includes('localhost') ||
     dbHostFromUrl.includes('127.0.0.1') ||
@@ -138,7 +143,7 @@ function assertStagingSafety() {
   }
 
   if (!isDbUrlStaging) {
-    console.error(`FATAL: DATABASE_URL host "${dbHostFromUrl}" is not recognized as staging! Aborting.`);
+    console.error(`FATAL: DATABASE_URL target is not recognized as staging project znanszbbasjfulcdipeo! Aborting.`);
     process.exit(1);
   }
 
