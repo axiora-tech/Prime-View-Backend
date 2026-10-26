@@ -1,4 +1,4 @@
-{
+  {
   "name": "prime-view-backend",
   "version": "1.0.0",
   "description": "",
@@ -8,7 +8,9 @@
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
     "start:prod": "node dist/main.js",
-    "test": "ts-node --transpile-only test/rate-limiter.test.ts"
+    "test": "ts-node --transpile-only test/rate-limiter.test.ts",
+    "seed:staging": "ts-node --transpile-only load-tests/seed-synthetic-staging.ts",
+    "seed:staging:clean": "ts-node --transpile-only load-tests/seed-synthetic-staging.ts --clean"
   },
   "keywords": [],
   "author": "",

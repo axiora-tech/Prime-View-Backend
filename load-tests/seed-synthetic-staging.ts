@@ -3,37 +3,80 @@
  *
  * SAFETY INVARIANTS:
  * 1. Strictly refuses execution against any production database or host.
- * 2. Requires STAGING_DB_HOST and PRODUCTION_HOSTS environment variables.
+ * 2. Requires STAGING_API_URL, STAGING_DB_HOST, and PRODUCTION_HOSTS environment variables.
  * 3. Never prints database credentials, passwords, or secrets.
  * 4. Generates purely synthetic data (no real customer information).
  * 5. Uses the real generateSchedule function from src/common/schedule-calculator.ts.
- * 6. Seeds in safe batches to avoid pool exhaustion or single-transaction locking.
- * 7. Supports safe cleanup of ONLY synthetic load-test records.
+ * 6. Seeds in safe streaming batches to avoid heap memory or pool connection exhaustion.
+ * 7. Supports safe cleanup of ONLY synthetic load-test records via --clean.
  */
 
-import { PrismaClient } from '@prisma/client';
+import {
+  PrismaClient,
+  AdminRole,
+  PlotCategory,
+  PlotStatus,
+  PaymentType,
+  PaymentKind,
+  PaymentStatus,
+  AccountStatus,
+  RegistrationStatus,
+  ReceiptStatus,
+} from '@prisma/client';
 import { generateSchedule } from '../src/common/schedule-calculator';
 
 // Pre-flight safety check
 function assertStagingSafety() {
+  const stagingApiUrl = process.env.STAGING_API_URL;
   const stagingDbHost = process.env.STAGING_DB_HOST;
   const productionHosts = (process.env.PRODUCTION_HOSTS || '')
     .split(',')
     .map((h) => h.trim().toLowerCase())
     .filter(Boolean);
 
-  if (!stagingDbHost || productionHosts.length === 0) {
+  if (!stagingApiUrl || !stagingDbHost || productionHosts.length === 0) {
     console.error('FATAL: Pre-flight safety check failed.');
-    console.error('Required environment variables: STAGING_DB_HOST, PRODUCTION_HOSTS.');
+    console.error('Required environment variables: STAGING_API_URL, STAGING_DB_HOST, PRODUCTION_HOSTS.');
+    console.error('Example:');
+    console.error('  STAGING_API_URL=https://staging.primeview.pk/api');
+    console.error('  STAGING_DB_HOST=staging.db.primeview.pk');
+    console.error('  PRODUCTION_HOSTS=api.primeview.pk,db.primeview.pk,primeview.pk');
     process.exit(1);
   }
 
+  const normalizedApiUrl = stagingApiUrl.toLowerCase();
   const normalizedDbHost = stagingDbHost.toLowerCase();
+
   for (const prodHost of productionHosts) {
-    if (normalizedDbHost === prodHost || normalizedDbHost.endsWith(`.${prodHost}`)) {
-      console.error(`FATAL: STAGING_DB_HOST "${stagingDbHost}" matches production host "${prodHost}"! Aborting.`);
+    if (
+      normalizedDbHost === prodHost ||
+      normalizedDbHost.endsWith(`.${prodHost}`) ||
+      normalizedApiUrl.includes(prodHost)
+    ) {
+      console.error(`FATAL: STAGING target matches production host "${prodHost}"! Aborting.`);
       process.exit(1);
     }
+  }
+
+  const isStagingApi =
+    normalizedApiUrl.includes('staging') ||
+    normalizedApiUrl.includes('localhost') ||
+    normalizedApiUrl.includes('127.0.0.1') ||
+    normalizedApiUrl.includes('test');
+  const isStagingDb =
+    normalizedDbHost.includes('staging') ||
+    normalizedDbHost.includes('localhost') ||
+    normalizedDbHost.includes('127.0.0.1') ||
+    normalizedDbHost.includes('test');
+
+  if (!isStagingApi) {
+    console.error(`FATAL: STAGING_API_URL "${stagingApiUrl}" is not recognized as staging! Aborting.`);
+    process.exit(1);
+  }
+
+  if (!isStagingDb) {
+    console.error(`FATAL: STAGING_DB_HOST "${stagingDbHost}" is not recognized as staging! Aborting.`);
+    process.exit(1);
   }
 
   if (normalizedDbHost.includes('primeview.pk') && !normalizedDbHost.includes('staging')) {
@@ -42,24 +85,46 @@ function assertStagingSafety() {
   }
 
   console.log('Safety pre-flight check passed:');
-  console.log(`- Staging database host: ${stagingDbHost}`);
+  console.log(`- Staging API URL: ${stagingApiUrl}`);
+  console.log(`- Staging DB Host: ${stagingDbHost}`);
   console.log(`- Production match check: false`);
   console.log(`- Staging isolation confirmed.`);
 }
 
 const isCleanMode = process.argv.includes('--clean');
+const isQuickMode = process.argv.includes('--quick'); // For quick validation of script logic
+
+const SYNTHETIC_BLOCKS = [
+  { id: 'synth-block-1', name: 'Synthetic Alpha Block', description: 'Synthetic staging block 1', totalPlots: 2000 },
+  { id: 'synth-block-2', name: 'Synthetic Beta Block', description: 'Synthetic staging block 2', totalPlots: 2000 },
+  { id: 'synth-block-3', name: 'Synthetic Gamma Block', description: 'Synthetic staging block 3', totalPlots: 2000 },
+  { id: 'synth-block-4', name: 'Synthetic Delta Block', description: 'Synthetic staging block 4', totalPlots: 2000 },
+  { id: 'synth-block-5', name: 'Synthetic Epsilon Block', description: 'Synthetic staging block 5', totalPlots: 2000 },
+  { id: 'synth-block-6', name: 'Synthetic Zeta Block', description: 'Synthetic staging block 6', totalPlots: 2000 },
+  { id: 'synth-block-7', name: 'Synthetic Eta Block', description: 'Synthetic staging block 7', totalPlots: 2000 },
+];
 
 async function main() {
   assertStagingSafety();
 
+  const dbUrl = process.env.DIRECT_URL || process.env.DATABASE_URL;
   const prisma = new PrismaClient({
+    datasources: dbUrl ? { db: { url: dbUrl } } : undefined,
     log: ['warn', 'error'],
   });
 
   try {
+    // Elevate connection session to super_admin for RLS-protected tables (AdminUser, Plot, etc.)
+    try {
+      await prisma.$executeRawUnsafe(
+        "SELECT set_config('app.current_role', 'super_admin', false), set_config('app.current_admin_id', 'synth-admin-001', false)"
+      );
+    } catch {
+      // Ignored if target DB does not use custom RLS settings
+    }
     if (isCleanMode) {
       console.log('Starting cleanup of synthetic load-test records...');
-      // Clean only synthetic records identified by loadtest tag/email
+
       const deletedAllocations = await prisma.paymentAllocation.deleteMany({
         where: { receipt: { transactionRef: { startsWith: 'SYNTH-TX-' } } },
       });
@@ -71,22 +136,32 @@ async function main() {
       console.log(`Deleted ${deletedReceipts.count} synthetic receipts.`);
 
       const deletedPayments = await prisma.paymentRecord.deleteMany({
-        where: { notes: { startsWith('[LOADTEST]') } },
+        where: { booking: { id: { startsWith: 'synth-bk-' } } },
       });
       console.log(`Deleted ${deletedPayments.count} synthetic payment records.`);
 
       const deletedBookings = await prisma.booking.deleteMany({
-        where: { customer: { email: { startsWith('loadtest.member.') } } },
+        where: { id: { startsWith: 'synth-bk-' } },
       });
       console.log(`Deleted ${deletedBookings.count} synthetic bookings.`);
 
+      const deletedPlots = await prisma.plot.deleteMany({
+        where: { id: { startsWith: 'synth-plot-' } },
+      });
+      console.log(`Deleted ${deletedPlots.count} synthetic plots.`);
+
+      const deletedBlocks = await prisma.block.deleteMany({
+        where: { id: { startsWith: 'synth-block-' } },
+      });
+      console.log(`Deleted ${deletedBlocks.count} synthetic blocks.`);
+
       const deletedMembers = await prisma.customer.deleteMany({
-        where: { email: { startsWith('loadtest.member.') } },
+        where: { email: { startsWith: 'loadtest.member.' } },
       });
       console.log(`Deleted ${deletedMembers.count} synthetic members.`);
 
       const deletedAdmins = await prisma.adminUser.deleteMany({
-        where: { email: { startsWith('loadtest.admin.') } },
+        where: { email: { startsWith: 'loadtest.admin.' } },
       });
       console.log(`Deleted ${deletedAdmins.count} synthetic admins.`);
 
@@ -94,22 +169,47 @@ async function main() {
       return;
     }
 
-    console.log('Starting deterministic synthetic staging seed in batches...');
+    const totalAdmins = isQuickMode ? 10 : 100;
+    const totalMembers = isQuickMode ? 100 : 10000;
+    const totalBookings = isQuickMode ? 104 : 10417; // 10,417 * 48 rows = 500,016 payment rows
+    const totalPendingReceipts = isQuickMode ? 30 : 3000;
 
-    // 1. Seed 100 fake admins in batches of 25
-    console.log('Seeding 100 fake admins...');
-    const adminBatchSize = 25;
-    for (let i = 0; i < 100; i += adminBatchSize) {
+    console.log(`Starting deterministic synthetic staging seed...`);
+    console.log(`Scale: ${totalAdmins} admins, ${totalMembers} members, 7 blocks, ${totalBookings} bookings, ~${totalBookings * 48} payments, ${totalPendingReceipts} receipts.`);
+
+    // 1. Seed 7 Blocks
+    console.log('Seeding 7 synthetic blocks...');
+    for (const block of SYNTHETIC_BLOCKS) {
+      await prisma.block.upsert({
+        where: { id: block.id },
+        update: { name: block.name, description: block.description, totalPlots: block.totalPlots },
+        create: block,
+      });
+    }
+
+    // 2. Seed Fake Admins (1 super_admin, 99 sub_admins)
+    console.log(`Seeding ${totalAdmins} fake admins...`);
+    const adminBatchSize = 50;
+    for (let i = 0; i < totalAdmins; i += adminBatchSize) {
       const adminBatch = [];
-      for (let j = i; j < i + adminBatchSize && j < 100; j++) {
-        const idStr = String(j).padStart(3, '0');
+      for (let j = i; j < i + adminBatchSize && j < totalAdmins; j++) {
+        const idStr = String(j + 1).padStart(3, '0');
         adminBatch.push({
+          id: `synth-admin-${idStr}`,
           username: `loadtest.admin.${idStr}`,
           email: `loadtest.admin.${idStr}@example.invalid`,
           passwordHash: '$2b$10$e7V.fakeHashedPasswordForLoadTestingOnly1234567890',
           fullName: `LoadTest Admin ${idStr}`,
-          role: j === 0 ? 'super_admin' : 'sub_admin',
+          role: j === 0 ? ('super_admin' as AdminRole) : ('sub_admin' as AdminRole),
           status: 'active',
+          permissions: {
+            can_reserve: true,
+            can_book: true,
+            can_create_customer: true,
+            can_edit_content: true,
+            can_verify_receipts: true,
+            can_view_customers: true,
+          },
         });
       }
       await prisma.adminUser.createMany({
@@ -118,20 +218,25 @@ async function main() {
       });
     }
 
-    // 2. Seed 10,000 fake members in batches of 500
-    console.log('Seeding 10,000 fake members...');
-    const memberBatchSize = 500;
-    for (let i = 0; i < 10000; i += memberBatchSize) {
+    // 3. Seed Fake Members
+    console.log(`Seeding ${totalMembers} fake members...`);
+    const memberBatchSize = 1000;
+    for (let i = 0; i < totalMembers; i += memberBatchSize) {
       const memberBatch = [];
-      for (let j = i; j < i + memberBatchSize && j < 10000; j++) {
+      for (let j = i; j < i + memberBatchSize && j < totalMembers; j++) {
         const idStr = String(j + 1).padStart(5, '0');
         memberBatch.push({
+          id: `synth-cust-${idStr}`,
           fullName: `LoadTest Member ${idStr}`,
           email: `loadtest.member.${idStr}@example.invalid`,
           phone: `+92300${idStr}`,
-          cnic: `00000${idStr.padStart(8, '0')}`,
+          cnic: `99999${idStr.padStart(8, '0')}`,
+          membershipNo: `PV-M-${idStr}`,
+          registrationStatus: 'complete' as RegistrationStatus,
+          accountStatus: 'active' as AccountStatus,
           passwordHash: '$2b$10$e7V.fakeHashedPasswordForLoadTestingOnly1234567890',
-          status: 'active',
+          credentialsPending: false,
+          termsAccepted: true,
         });
       }
       await prisma.customer.createMany({
@@ -140,7 +245,169 @@ async function main() {
       });
     }
 
-    console.log('Synthetic data seed finished successfully.');
+    // 4. Seed Synthetic Plots
+    console.log(`Seeding ${totalBookings} synthetic plots...`);
+    const plotBatchSize = 1000;
+    for (let i = 0; i < totalBookings; i += plotBatchSize) {
+      const plotBatch = [];
+      for (let j = i; j < i + plotBatchSize && j < totalBookings; j++) {
+        const idStr = String(j + 1).padStart(5, '0');
+        const blockId = SYNTHETIC_BLOCKS[j % SYNTHETIC_BLOCKS.length].id;
+        const custId = `synth-cust-${String((j % totalMembers) + 1).padStart(5, '0')}`;
+        plotBatch.push({
+          id: `synth-plot-${idStr}`,
+          blockId: blockId,
+          plotNumber: `SP-${idStr}`,
+          plotType: '10_marla',
+          category: 'residential' as PlotCategory,
+          size: '10 Marla',
+          price: 5000000,
+          status: 'booked' as PlotStatus,
+          currentOwnerId: custId,
+        });
+      }
+      await prisma.plot.createMany({
+        data: plotBatch,
+        skipDuplicates: true,
+      });
+    }
+
+    // 5. Seed Synthetic Bookings
+    console.log(`Seeding ${totalBookings} synthetic bookings...`);
+    const bookingBatchSize = 1000;
+    for (let i = 0; i < totalBookings; i += bookingBatchSize) {
+      const bookingBatch = [];
+      for (let j = i; j < i + bookingBatchSize && j < totalBookings; j++) {
+        const idStr = String(j + 1).padStart(5, '0');
+        const custId = `synth-cust-${String((j % totalMembers) + 1).padStart(5, '0')}`;
+        const adminId = `synth-admin-${String((j % totalAdmins) + 1).padStart(3, '0')}`;
+        bookingBatch.push({
+          id: `synth-bk-${idStr}`,
+          customerId: custId,
+          plotId: `synth-plot-${idStr}`,
+          paymentType: 'installment' as PaymentType,
+          status: 'active',
+          registrationStatus: 'complete' as RegistrationStatus,
+          bookingDate: new Date('2025-01-01T12:00:00.000Z'),
+          confirmationDate: new Date('2025-01-05T12:00:00.000Z'),
+          installmentPlan: {
+            totalPayment: 5000000,
+            downpayment: 1250000,
+            planYears: 4,
+            paidAfterEveryMonths: 1,
+            numberOfInstallments: 48,
+          },
+          createdByAdminId: adminId,
+        });
+      }
+      await prisma.booking.createMany({
+        data: bookingBatch,
+        skipDuplicates: true,
+      });
+    }
+
+    // 6. Generate Installment Schedules & Seed ~500,000 Payment Records
+    console.log(`Generating installment schedules via real generateSchedule() and inserting payment rows...`);
+    // Pre-calculate canonical 4-year schedule rows using real schedule calculator
+    const canonicalSchedule = generateSchedule({
+      plotPriceRupees: 5000000,
+      planYears: 4,
+      bookingDate: new Date('2025-01-01T12:00:00.000Z'),
+      scheduleVersion: 2,
+    });
+
+    const paymentChunkBookings = 100; // 100 bookings * 48 rows = 4,800 payment records per batch
+    let totalPaymentsCreated = 0;
+
+    for (let i = 0; i < totalBookings; i += paymentChunkBookings) {
+      const paymentBatch = [];
+      const endBookingIndex = Math.min(i + paymentChunkBookings, totalBookings);
+
+      for (let j = i; j < endBookingIndex; j++) {
+        const bkIdStr = String(j + 1).padStart(5, '0');
+        const bkId = `synth-bk-${bkIdStr}`;
+
+        for (const row of canonicalSchedule.rows) {
+          const isPaid = row.seq <= 2;
+          paymentBatch.push({
+            id: `synth-pmt-${bkIdStr}-${row.seq}`,
+            bookingId: bkId,
+            feeType: row.feeType,
+            installmentNumber: row.installmentNumber,
+            dueDate: row.dueDate,
+            amount: row.amount,
+            paidAmount: isPaid ? row.amount : 0,
+            paidDate: isPaid ? new Date('2025-01-10T12:00:00.000Z') : null,
+            transactionRef: isPaid ? `SYNTH-PAY-${bkIdStr}-${row.seq}` : null,
+            status: isPaid ? ('paid' as PaymentStatus) : ('pending' as PaymentStatus),
+          });
+        }
+      }
+
+      await prisma.paymentRecord.createMany({
+        data: paymentBatch,
+        skipDuplicates: true,
+      });
+
+      totalPaymentsCreated += paymentBatch.length;
+      if (totalPaymentsCreated % 50000 === 0 || totalPaymentsCreated === totalBookings * 48) {
+        console.log(`Inserted ${totalPaymentsCreated} / ${totalBookings * 48} synthetic payment rows...`);
+      }
+    }
+
+    // 7. Seed 3,000 Synthetic Pending Receipts (with metadata and synthetic test image URLs)
+    console.log(`Seeding ${totalPendingReceipts} synthetic pending receipts...`);
+    const banks = ['HBL', 'Meezan Bank', 'Allied Bank', 'MCB Bank', 'Bank Alfalah'];
+    const receiptBatchSize = 500;
+
+    for (let i = 0; i < totalPendingReceipts; i += receiptBatchSize) {
+      const receiptBatch = [];
+      for (let j = i; j < i + receiptBatchSize && j < totalPendingReceipts; j++) {
+        const slipId = String(j + 1).padStart(6, '0');
+        const bkIndex = j % totalBookings;
+        const memberIndex = j % totalMembers;
+        const bkIdStr = String(bkIndex + 1).padStart(5, '0');
+        const custIdStr = String(memberIndex + 1).padStart(5, '0');
+
+        receiptBatch.push({
+          id: `synth-rcpt-${slipId}`,
+          customerId: `synth-cust-${custIdStr}`,
+          bookingId: `synth-bk-${bkIdStr}`,
+          paymentRecordId: `synth-pmt-${bkIdStr}-3`, // 3rd installment (pending)
+          depositoryBank: banks[j % banks.length],
+          transactionRef: `SYNTH-TX-${slipId}`,
+          slipNumber: `SYNTH-SLIP-${slipId}`,
+          paymentDate: new Date('2026-03-01T10:00:00.000Z'),
+          amount: 104166.67,
+          paymentKind: 'regular' as PaymentKind,
+          status: 'pending' as ReceiptStatus,
+          receiptFileUrl: 'https://staging-storage.primeview.invalid/synthetic-receipts/synth-receipt-test-image.jpg',
+          previewData: {
+            synthetic: true,
+            loadTestBatch: 'phase-12',
+            notes: 'Synthetic pending receipt for staging load test',
+            metadataVersion: 1,
+            generatedAt: new Date().toISOString(),
+          },
+          uploadedAt: new Date('2026-03-01T10:00:00.000Z'),
+        });
+      }
+
+      await prisma.receiptSubmission.createMany({
+        data: receiptBatch,
+        skipDuplicates: true,
+      });
+    }
+
+    console.log('Synthetic staging seed completed successfully!');
+    console.log(`Summary of seeded data:`);
+    console.log(`- Blocks: 7`);
+    console.log(`- Admins: ${totalAdmins}`);
+    console.log(`- Members: ${totalMembers}`);
+    console.log(`- Plots: ${totalBookings}`);
+    console.log(`- Bookings: ${totalBookings}`);
+    console.log(`- Payments: ${totalPaymentsCreated}`);
+    console.log(`- Pending Receipts: ${totalPendingReceipts}`);
   } finally {
     await prisma.$disconnect();
   }
