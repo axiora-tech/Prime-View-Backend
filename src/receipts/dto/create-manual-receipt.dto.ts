@@ -70,7 +70,7 @@ export class CreateManualReceiptDto {
 
   @IsOptional()
   @IsString()
-  plotType?: string; // 'Residential' | 'Commercial'
+  plotType?: string; // 'Residential' | 'Commercial' | 'Farm Houses'
 
   @IsString()
   @IsNotEmpty({ message: 'Payment category is required' })
