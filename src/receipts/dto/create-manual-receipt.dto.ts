@@ -50,6 +50,10 @@ export class CreateManualReceiptDto {
 
   @IsOptional()
   @IsString()
+  phoneNumber?: string;
+
+  @IsOptional()
+  @IsString()
   membershipNumber?: string;
 
   @IsOptional()
