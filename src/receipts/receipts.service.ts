@@ -3309,48 +3309,64 @@ export class ReceiptsService {
         }
       }
 
-      // 2. Reserve slip number (3 attempts with collision check on both tables)
+      // 2. Reserve slip number (custom or generated with 3 collision attempts)
       const formatVersion = Number(process.env.RECEIPT_NUMBER_FORMAT_VERSION || '1');
       const year = new Date().getFullYear();
       let slipNumber: string | null = null;
       let reservationId: string | null = null;
 
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        const candidate = formatVersion === 2
-          ? generateSlipNumber(year)
-          : `PV-SLIP-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
-
+      const customCandidate = dto.slipNumber?.trim();
+      if (customCandidate) {
         const inSubmissions = await tx.receiptSubmission.findUnique({
-          where: { slipNumber: candidate },
+          where: { slipNumber: customCandidate },
           select: { id: true },
         });
         const inManual = await tx.manualReceipt.findUnique({
-          where: { slipNumber: candidate },
+          where: { slipNumber: customCandidate },
           select: { id: true },
         });
 
         if (inSubmissions || inManual) {
-          if (attempt === 3) {
-            throw new ServiceUnavailableException({
-              error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
-              message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
-            });
-          }
-          continue;
+          throw new ConflictException({
+            error: 'SLIP_NUMBER_ALREADY_EXISTS',
+            message: `Slip number ${customCandidate} is already in use. Please provide a unique number or leave empty to auto-generate.`,
+          });
         }
 
         try {
           const resRow = await tx.receiptNumberReservation.create({
             data: {
-              slipNumber: candidate,
+              slipNumber: customCandidate,
               status: 'RESERVED',
             },
           });
-          slipNumber = candidate;
+          slipNumber = customCandidate;
           reservationId = resRow.id;
-          break;
         } catch (resErr: any) {
           if (resErr.code === 'P2002' || resErr.message?.includes('unique') || resErr.message?.includes('duplicate key')) {
+            throw new ConflictException({
+              error: 'SLIP_NUMBER_ALREADY_EXISTS',
+              message: `Slip number ${customCandidate} is already in use. Please provide a unique number.`,
+            });
+          }
+          throw resErr;
+        }
+      } else {
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          const candidate = formatVersion === 2
+            ? generateSlipNumber(year)
+            : `PV-SLIP-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+          const inSubmissions = await tx.receiptSubmission.findUnique({
+            where: { slipNumber: candidate },
+            select: { id: true },
+          });
+          const inManual = await tx.manualReceipt.findUnique({
+            where: { slipNumber: candidate },
+            select: { id: true },
+          });
+
+          if (inSubmissions || inManual) {
             if (attempt === 3) {
               throw new ServiceUnavailableException({
                 error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
@@ -3359,7 +3375,29 @@ export class ReceiptsService {
             }
             continue;
           }
-          throw resErr;
+
+          try {
+            const resRow = await tx.receiptNumberReservation.create({
+              data: {
+                slipNumber: candidate,
+                status: 'RESERVED',
+              },
+            });
+            slipNumber = candidate;
+            reservationId = resRow.id;
+            break;
+          } catch (resErr: any) {
+            if (resErr.code === 'P2002' || resErr.message?.includes('unique') || resErr.message?.includes('duplicate key')) {
+              if (attempt === 3) {
+                throw new ServiceUnavailableException({
+                  error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
+                  message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
+                });
+              }
+              continue;
+            }
+            throw resErr;
+          }
         }
       }
 

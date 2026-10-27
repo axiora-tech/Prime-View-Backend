@@ -10,6 +10,10 @@ import {
 } from 'class-validator';
 
 export class CreateManualReceiptDto {
+  @IsOptional()
+  @IsString()
+  slipNumber?: string;
+
   @IsString()
   @IsNotEmpty()
   receiptDate: string; // YYYY-MM-DD format (no future dates)
