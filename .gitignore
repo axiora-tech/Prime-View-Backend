@@ -8,9 +8,6 @@ dist/
 .env
 .env.*
 !.env.example
-.env.staging
-.env.staging.local
-
 # logs
 *.log
 npm-debug.log*
@@ -29,8 +26,3 @@ Thumbs.db
 /*.ts
 /*.js
 !index.js
-
-# load test artifacts & tokens
-load-tests/tokens.json
-load-tests/results/
-load-tests/capacity-probe.js

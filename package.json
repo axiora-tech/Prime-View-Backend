@@ -8,9 +8,7 @@
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
     "start:prod": "node dist/main.js",
-    "test": "ts-node --transpile-only test/rate-limiter.test.ts",
-    "seed:staging": "ts-node --transpile-only load-tests/seed-synthetic-staging.ts",
-    "seed:staging:clean": "ts-node --transpile-only load-tests/seed-synthetic-staging.ts --clean"
+    "test": "ts-node --transpile-only test/rate-limiter.test.ts"
   },
   "keywords": [],
   "author": "",
