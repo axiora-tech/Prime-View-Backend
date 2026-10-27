@@ -3199,7 +3199,7 @@ export class ReceiptsService {
     idempotencyKey: string,
   ) {
     if (session.role === 'sub_admin') {
-      const hasAuth = Boolean(session.permissions?.can_verify_receipts);
+      const hasAuth = Boolean(session.permissions?.can_issue_manual_receipts || session.permissions?.can_verify_receipts);
       if (!hasAuth) {
         throw new ForbiddenException({
           error: 'ACCESS_DENIED',
@@ -3503,7 +3503,7 @@ export class ReceiptsService {
    */
   async getManualReceipts(query: QueryManualReceiptsDto, session: any) {
     if (session.role === 'sub_admin') {
-      const hasAuth = Boolean(session.permissions?.can_verify_receipts);
+      const hasAuth = Boolean(session.permissions?.can_issue_manual_receipts || session.permissions?.can_verify_receipts);
       if (!hasAuth) {
         throw new ForbiddenException({
           error: 'ACCESS_DENIED',
@@ -3578,7 +3578,7 @@ export class ReceiptsService {
    */
   async getManualReceiptById(id: string, session: any) {
     if (session.role === 'sub_admin') {
-      const hasAuth = Boolean(session.permissions?.can_verify_receipts);
+      const hasAuth = Boolean(session.permissions?.can_issue_manual_receipts || session.permissions?.can_verify_receipts);
       if (!hasAuth) {
         throw new ForbiddenException({
           error: 'ACCESS_DENIED',
@@ -3621,7 +3621,7 @@ export class ReceiptsService {
     idempotencyKey: string,
   ) {
     if (session.role === 'sub_admin') {
-      const hasAuth = Boolean(session.permissions?.can_verify_receipts);
+      const hasAuth = Boolean(session.permissions?.can_issue_manual_receipts || session.permissions?.can_verify_receipts);
       if (!hasAuth) {
         throw new ForbiddenException({
           error: 'ACCESS_DENIED',
