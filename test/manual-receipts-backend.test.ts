@@ -345,7 +345,7 @@ describe('Manual Receipts Backend Test Suite', () => {
     );
 
     // Authorized Sub-admin succeeds
-    const createdBySub = await realService.createManualReceipt(
+    const createdBySub: any = await realService.createManualReceipt(
       {
         memberName: 'Zahid Khan',
         receiptDate: '2026-10-27',
@@ -362,7 +362,7 @@ describe('Manual Receipts Backend Test Suite', () => {
     assert.ok(createdBySub.slipNumber);
 
     // Super admin succeeds
-    const createdBySuper = await realService.createManualReceipt(
+    const createdBySuper: any = await realService.createManualReceipt(
       {
         memberName: 'Kamran Ali',
         receiptDate: '2026-10-27',
@@ -395,18 +395,18 @@ describe('Manual Receipts Backend Test Suite', () => {
     const key = 'test-idemp-replay-key-01';
 
     // First call
-    const firstResult = await realController.createManualReceipt(payload as any, superAdminSession, key);
+    const firstResult: any = await realController.createManualReceipt(payload as any, superAdminSession, key);
     assert.equal(manualReceiptsStore.length, countBefore + 1);
 
     // Second call with same idempotency key
-    const secondResult = await realController.createManualReceipt(payload as any, superAdminSession, key);
+    const secondResult: any = await realController.createManualReceipt(payload as any, superAdminSession, key);
     assert.equal(manualReceiptsStore.length, countBefore + 1, 'No duplicate record created');
     assert.equal(firstResult.id, secondResult.id);
     assert.equal(firstResult.slipNumber, secondResult.slipNumber);
   });
 
   test('4. Cancellation updates status, records reason, writes audit, and prevents un-cancel', async () => {
-    const receipt = await realService.createManualReceipt(
+    const receipt: any = await realService.createManualReceipt(
       {
         memberName: 'Faisal Mehmood',
         receiptDate: '2026-10-27',
@@ -420,7 +420,7 @@ describe('Manual Receipts Backend Test Suite', () => {
     );
 
     // Cancel receipt
-    const cancelRes = await realController.cancelManualReceipt(
+    const cancelRes: any = await realController.cancelManualReceipt(
       receipt.id,
       { reason: 'Cash deposited in wrong account by administrative oversight' },
       superAdminSession,
@@ -445,7 +445,7 @@ describe('Manual Receipts Backend Test Suite', () => {
   });
 
   test('5. Public verification by slip number and verificationToken', async () => {
-    const receipt = await realService.createManualReceipt(
+    const receipt: any = await realService.createManualReceipt(
       {
         memberName: 'Dr. Kokab Farooq',
         cnic: '13101-7654321-3',
@@ -466,7 +466,7 @@ describe('Manual Receipts Backend Test Suite', () => {
     );
 
     // 1. Verify by slip number
-    const verifyBySlip = await realService.publicVerifySlip(receipt.slipNumber);
+    const verifyBySlip: any = await realService.publicVerifySlip(receipt.slipNumber);
     assert.ok(verifyBySlip);
     assert.equal(verifyBySlip.exists, true);
     assert.equal(verifyBySlip.status, 'verified');
@@ -483,7 +483,7 @@ describe('Manual Receipts Backend Test Suite', () => {
     assert.equal((verifyBySlip as any).transactionReference, undefined);
 
     // 3. Verify by verificationToken
-    const verifyByToken = await realService.publicVerifySlip(receipt.verificationToken);
+    const verifyByToken: any = await realService.publicVerifySlip(receipt.verificationToken);
     assert.ok(verifyByToken);
     assert.equal(verifyByToken.slipNumber, receipt.slipNumber);
     assert.equal(verifyByToken.receiptType, 'manual');
@@ -492,7 +492,7 @@ describe('Manual Receipts Backend Test Suite', () => {
     const stored = manualReceiptsStore.find((m) => m.id === receipt.id);
     stored.amount = 9999999; // Tampered!
 
-    const tamperedVerify = await realService.publicVerifySlip(receipt.slipNumber);
+    const tamperedVerify: any = await realService.publicVerifySlip(receipt.slipNumber);
     assert.equal(tamperedVerify.status, 'integrity_mismatch');
     assert.equal(tamperedVerify.exists, true);
 
@@ -501,7 +501,7 @@ describe('Manual Receipts Backend Test Suite', () => {
     stored.status = 'cancelled';
     stored.cancelledAt = new Date();
 
-    const cancelledVerify = await realService.publicVerifySlip(receipt.slipNumber);
+    const cancelledVerify: any = await realService.publicVerifySlip(receipt.slipNumber);
     assert.equal(cancelledVerify.status, 'cancelled');
     assert.ok(cancelledVerify.cancelledAt);
   });
