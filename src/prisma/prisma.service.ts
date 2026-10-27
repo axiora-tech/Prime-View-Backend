@@ -23,11 +23,41 @@ export interface ScopedSession {
  */
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
+  private static instanceCount = 0;
+  public readonly instanceId: number;
+
   constructor(@Optional() options?: Prisma.PrismaClientOptions) {
+    PrismaService.instanceCount++;
+    const currentInstance = PrismaService.instanceCount;
+
+    // Read connection_limit and pool_timeout from environment
+    let datasourceUrl = process.env.DATABASE_URL;
+    const connLimit = process.env.DATABASE_CONNECTION_LIMIT || process.env.PRISMA_CONNECTION_LIMIT;
+    const poolTimeout = process.env.DATABASE_POOL_TIMEOUT || process.env.PRISMA_POOL_TIMEOUT;
+
+    if (datasourceUrl && (connLimit || poolTimeout)) {
+      try {
+        const u = new URL(datasourceUrl);
+        if (connLimit && !u.searchParams.has('connection_limit')) {
+          u.searchParams.set('connection_limit', connLimit);
+        }
+        if (poolTimeout && !u.searchParams.has('pool_timeout')) {
+          u.searchParams.set('pool_timeout', poolTimeout);
+        }
+        datasourceUrl = u.toString();
+      } catch (err) {
+        // Leave datasourceUrl as-is if parsing fails
+      }
+    }
+
     super({
+      datasources: datasourceUrl ? { db: { url: datasourceUrl } } : undefined,
       log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
       ...(options || {}),
     });
+
+    this.instanceId = currentInstance;
+    console.log(`[PrismaService] Initialized instance #${this.instanceId} (Total active: ${PrismaService.instanceCount})`);
   }
 
   async onModuleInit() {

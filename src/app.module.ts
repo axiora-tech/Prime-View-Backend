@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
+import { PrismaModule } from './prisma/prisma.module';
 import { AuthModule } from './auth/auth.module';
-import { PrismaService } from './prisma/prisma.service';
 import { BlocksModule } from './blocks/blocks.module';
 import { PlotsModule } from './plots/plots.module';
 import { CustomersModule } from './customers/customers.module';
@@ -28,6 +28,7 @@ import { BookingRequestsModule } from './booking-requests/booking-requests.modul
       ttl: 60000,
       limit: 120,
     }]),
+    PrismaModule,
     RealtimeModule,
     AuthModule,
     BlocksModule,
@@ -49,7 +50,6 @@ import { BookingRequestsModule } from './booking-requests/booking-requests.modul
   ],
   controllers: [],
   providers: [
-    PrismaService,
     {
       provide: APP_GUARD,
       useClass: AppThrottlerGuard,

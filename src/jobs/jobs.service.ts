@@ -44,8 +44,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           attempts INT NOT NULL DEFAULT 0,
           created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
           updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
-        );
-        CREATE INDEX IF NOT EXISTS idx_background_jobs_status ON background_jobs (status, created_at);
+        )
+      `);
+      await this.prisma.$executeRawUnsafe(`
+        CREATE INDEX IF NOT EXISTS idx_background_jobs_status ON background_jobs (status, created_at)
       `);
       this.logger.log('Postgres background_jobs table verified.');
     } catch (err: any) {

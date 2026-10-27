@@ -6,7 +6,6 @@ import { AuthController } from './auth.controller';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { PermissionScopeGuard } from './guards/permission-scope.guard';
 import { JwtStrategy } from './jwt.strategy';
-import { PrismaService } from '../prisma/prisma.service';
 
 @Global()
 @Module({
@@ -17,7 +16,7 @@ import { PrismaService } from '../prisma/prisma.service';
       signOptions: { expiresIn: '1d' },
     }),
   ],
-  providers: [AuthService, JwtStrategy, PrismaService, JwtAuthGuard, PermissionScopeGuard],
+  providers: [AuthService, JwtStrategy, JwtAuthGuard, PermissionScopeGuard],
   controllers: [AuthController],
   exports: [AuthService, PassportModule, JwtModule, JwtAuthGuard, PermissionScopeGuard],
 })
