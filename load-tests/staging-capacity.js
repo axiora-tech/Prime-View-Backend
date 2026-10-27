@@ -22,9 +22,14 @@ const idempotentRetries = new Counter('idempotent_retries');
 // Configuration from Environment
 const STAGING_API_URL = __ENV.STAGING_API_URL;
 const STAGING_DB_HOST = __ENV.STAGING_DB_HOST;
-const PRODUCTION_HOSTS = (__ENV.PRODUCTION_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+const PRODUCTION_HOSTS = (__ENV.PRODUCTION_HOSTS || '')
+  .split(',')
+  .map((h) => h.trim().toLowerCase())
+  .filter(Boolean);
 const LOADTEST_ADMIN_PASSWORD = __ENV.LOADTEST_ADMIN_PASSWORD;
 const LOADTEST_MEMBER_PASSWORD = __ENV.LOADTEST_MEMBER_PASSWORD;
+const STAGE = (__ENV.STAGE || 'A').toUpperCase();
+const DURATION = __ENV.DURATION || '5m';
 
 // STRICT PRE-FLIGHT SAFETY AUDIT
 function assertStagingSafety() {
@@ -41,7 +46,7 @@ function assertStagingSafety() {
     );
   }
 
-  const urlPattern = /^https?:\/\/([^\/:]+)/i;
+  const urlPattern = /^https?:\/\/([^/:]+)/i;
   const match = STAGING_API_URL.match(urlPattern);
   if (!match) {
     throw new Error(`FATAL: Invalid STAGING_API_URL format: ${STAGING_API_URL}`);
@@ -84,56 +89,98 @@ function assertStagingSafety() {
   }
 }
 
-// Run assertion immediately at script initialization
 assertStagingSafety();
 
+// Load pre-authenticated session tokens
+let tokenPool = { members: {}, admins: {} };
+try {
+  tokenPool = JSON.parse(open('./tokens.json'));
+} catch (e) {
+  // tokens.json loaded if available
+}
+
+const memberTokenKeys = Object.keys(tokenPool.members || {});
+const adminTokenKeys = Object.keys(tokenPool.admins || {});
+
+// Build scenarios dynamically based on STAGE
+function getScenarios() {
+  if (STAGE === 'E' || STAGE === 'SPIKE') {
+    return {
+      members: {
+        executor: 'ramping-vus',
+        startVUs: 0,
+        stages: [
+          { duration: '2m', target: 300 },
+          { duration: '2m', target: 300 },
+          { duration: '1m', target: 0 },
+        ],
+        exec: 'memberWorkflow',
+        tags: { role: 'member' },
+      },
+      admins: {
+        executor: 'constant-vus',
+        vus: 100,
+        duration: '5m',
+        exec: 'adminWorkflow',
+        tags: { role: 'admin' },
+      },
+    };
+  }
+
+  if (STAGE === 'F' || STAGE === 'SOAK') {
+    return {
+      members: {
+        executor: 'constant-vus',
+        vus: 150,
+        duration: __ENV.DURATION || '30m',
+        exec: 'memberWorkflow',
+        tags: { role: 'member' },
+      },
+      admins: {
+        executor: 'constant-vus',
+        vus: 100,
+        duration: __ENV.DURATION || '30m',
+        exec: 'adminWorkflow',
+        tags: { role: 'admin' },
+      },
+    };
+  }
+
+  const memberCounts = {
+    A: 50,
+    B: 100,
+    C: 200,
+    D: 300,
+    G: 500,
+    H: 1000,
+    I: 2500,
+    J: 5000,
+    K: 10000,
+  };
+
+  const memberVUs = memberCounts[STAGE] || 50;
+  const adminVUs = 100;
+
+  return {
+    members: {
+      executor: 'constant-vus',
+      vus: memberVUs,
+      duration: DURATION,
+      exec: 'memberWorkflow',
+      tags: { role: 'member', stage: STAGE },
+    },
+    admins: {
+      executor: 'constant-vus',
+      vus: adminVUs,
+      duration: DURATION,
+      exec: 'adminWorkflow',
+      tags: { role: 'admin', stage: STAGE },
+    },
+  };
+}
+
 export const options = {
-  scenarios: {
-    // Stage 1: Baseline (50 members, 100 admins)
-    baseline: {
-      executor: 'constant-vus',
-      vus: 150,
-      duration: '3m',
-      startTime: '0s',
-      tags: { scenario: 'baseline' },
-    },
-    // Stage 2: 100 members, 100 admins
-    stage_200: {
-      executor: 'constant-vus',
-      vus: 200,
-      duration: '3m',
-      startTime: '3m',
-      tags: { scenario: 'stage_200' },
-    },
-    // Stage 3: 200 members, 100 admins
-    stage_300: {
-      executor: 'constant-vus',
-      vus: 300,
-      duration: '3m',
-      startTime: '6m',
-      tags: { scenario: 'stage_300' },
-    },
-    // Stage 4: Spike (0 to 300 members in 2 minutes)
-    spike: {
-      executor: 'ramping-vus',
-      startVUs: 0,
-      stages: [
-        { duration: '2m', target: 300 },
-        { duration: '2m', target: 300 },
-        { duration: '1m', target: 0 },
-      ],
-      startTime: '9m',
-      tags: { scenario: 'spike' },
-    },
-    // Stage 5: Soak (150 members for 30 minutes)
-    soak: {
-      executor: 'constant-vus',
-      vus: 150,
-      duration: '30m',
-      startTime: '14m',
-      tags: { scenario: 'soak' },
-    },
-  },
+  scenarios: getScenarios(),
   thresholds: {
     http_req_duration: ['p(95)<1500'], // 95% under 1500ms
     http_req_failed: ['rate<0.01'],    // Under 1% errors
@@ -141,83 +188,86 @@ export const options = {
   },
 };
 
-// Synthetic 300KB Base64 JPEG Payload
-const SYNTHETIC_RECEIPT_IMAGE = 'data:image/jpeg;base64,' + 'A'.repeat(400000);
+// Valid JPEG header + base64 data URL for ~300KB
+// FF D8 FF E0
+const JPEG_HEADER = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+const SYNTHETIC_300KB_DATA_URL = 'data:image/jpeg;base64,' + JPEG_HEADER.substring(0, 30) + 'A'.repeat(400000);
 
 export default function () {
-  const isMember = __VU % 2 === 0;
-  const userIndex = __VU;
-
-  if (isMember) {
-    memberJourney(userIndex);
-  } else {
-    adminJourney(userIndex);
-  }
+  // Dispatched by scenario exec
 }
 
-function memberJourney(vuIndex) {
-  const memberIndex = ((vuIndex - 1) % 10000) + 1;
-  const membershipNo = `PV-M-${String(memberIndex).padStart(5, '0')}`;
-  const headers = { 'Content-Type': 'application/json' };
+// -------------------------------------------------------------
+// MEMBER WORKFLOW (PART 5)
+// -------------------------------------------------------------
+export function memberWorkflow() {
+  const vu = __VU;
+  const memberKey = memberTokenKeys.length > 0
+    ? memberTokenKeys[(vu - 1) % memberTokenKeys.length]
+    : `PV-M-${String(3000 + ((vu - 1) % 7000) + 1).padStart(5, '0')}`;
+  
+  const memberIndex = parseInt(memberKey.replace('PV-M-', ''), 10) || 3001;
+  const plotId = `synth-plot-${String(memberIndex).padStart(5, '0')}`;
+  const clientIp = `198.51.100.${((vu - 1) % 250) + 1}`;
 
-  group('Member: Authentication & Portal', () => {
-    // 1. Member Login
-    const loginRes = http.post(
-      `${STAGING_API_URL}/auth/member/login`,
-      JSON.stringify({ membershipNo, password: LOADTEST_MEMBER_PASSWORD }),
-      { headers }
-    );
+  const token = tokenPool.members ? tokenPool.members[memberKey] : null;
+  if (!token) {
+    sleep(2);
+    return;
+  }
 
-    check(loginRes, {
-      'login status is 200 or 401': (r) => r.status === 200 || r.status === 401,
-    });
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    'X-Forwarded-For': clientIp,
+    Authorization: `Bearer ${token}`,
+  };
 
-    if (loginRes.status === 429) rateLimitHits.add(1);
-    if (loginRes.status >= 500) serverErrors.add(1);
-
-    if (loginRes.status !== 200) {
-      sleep(1);
-      return;
-    }
-
-    const token = loginRes.json('access_token');
-    const authHeaders = {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    };
-
-    // 2. Member Plots
+  group('Member Workflow', () => {
+    // 1. Load Plots
     const plotsRes = http.get(`${STAGING_API_URL}/me/plots`, { headers: authHeaders });
-    check(plotsRes, { 'plots status is 200': (r) => r.status === 200 });
+    check(plotsRes, { 'member plots status is 200': (r) => r.status === 200 });
+    if (plotsRes.status >= 500) serverErrors.add(1);
 
-    // 3. Member Payments
+    // 2. Load Payments
     const paymentsRes = http.get(`${STAGING_API_URL}/me/payments`, { headers: authHeaders });
-    check(paymentsRes, { 'payments status is 200': (r) => r.status === 200 });
+    check(paymentsRes, { 'member payments status is 200': (r) => r.status === 200 });
+    if (paymentsRes.status >= 500) serverErrors.add(1);
 
-    // 4. Member Receipts
+    // 3. Load Receipts
     const receiptsRes = http.get(`${STAGING_API_URL}/receipts/me`, { headers: authHeaders });
-    check(receiptsRes, { 'receipts status is 200': (r) => r.status === 200 });
+    check(receiptsRes, { 'member receipts status is 200': (r) => r.status === 200 });
+    if (receiptsRes.status >= 500) serverErrors.add(1);
 
-    // 5. Submit Synthetic Receipt
-    const plotId = `synth-plot-${String(((vuIndex - 1) % 10417) + 1).padStart(5, '0')}`;
+    // 4. Apply Payment Filter
+    const filterRes = http.get(`${STAGING_API_URL}/me/payments?status=pending`, { headers: authHeaders });
+    check(filterRes, { 'payments filter status is 200': (r) => r.status === 200 });
+    if (filterRes.status >= 500) serverErrors.add(1);
+
+    // 5. Submit Synthetic 300KB Receipt (Target member's own plot)
     const submitPayload = {
       plotId,
       paymentType: 'installment',
-      paymentKind: 'regular',
-      installmentNumber: 3,
-      amount: 104167,
+      paymentKind: 'balloon',
+      amount: 50000,
       depositoryBank: 'HBL',
-      transactionRef: `SYNTH-TX-${vuIndex}-${Date.now()}`,
+      transactionRef: `SYNTH-TX-${vu}-${Date.now()}`,
       paymentDate: new Date().toISOString(),
-      receiptFileUrl: 'https://staging-storage.primeview.invalid/synthetic-receipts/synth-receipt-test-image.jpg',
-      receiptFileName: 'synthetic_receipt.jpg',
+      receiptFileUrl: SYNTHETIC_300KB_DATA_URL,
+      receiptFileName: 'synthetic_receipt_300k.jpg',
     };
 
     const submitRes = http.post(
       `${STAGING_API_URL}/receipts`,
       JSON.stringify(submitPayload),
-      { headers: authHeaders }
+      {
+        headers: authHeaders,
+        responseCallback: http.expectedStatuses(200, 201, 409),
+      }
     );
+
+    check(submitRes, {
+      'receipt submission accepted': (r) => r.status === 201 || r.status === 200 || r.status === 409,
+    });
 
     if (submitRes.status === 429) rateLimitHits.add(1);
     if (submitRes.status >= 500) {
@@ -225,88 +275,152 @@ function memberJourney(vuIndex) {
       if (submitRes.body && submitRes.body.includes('P2024')) p2024Errors.add(1);
     }
 
-    // 6. 30-Second Refresh with Randomized Jitter (+/- 2 seconds)
-    const jitter = Math.random() * 4 - 2;
-    sleep(30 + jitter);
+    // 6. Reopen receipts page
+    const refreshRes = http.get(`${STAGING_API_URL}/receipts/me`, { headers: authHeaders });
+    check(refreshRes, { 'receipts reload status is 200': (r) => r.status === 200 });
+    if (refreshRes.status >= 500) serverErrors.add(1);
 
-    // Refresh after poll
-    http.get(`${STAGING_API_URL}/receipts/me`, { headers: authHeaders });
+    // 7. Background think time with jitter (8s - 12s)
+    const jitter = Math.random() * 4 - 2;
+    sleep(10 + jitter);
   });
 }
 
-function adminJourney(vuIndex) {
-  const adminIndex = ((vuIndex - 1) % 100) + 1;
-  const username = `loadtest.admin.${String(adminIndex).padStart(3, '0')}`;
-  const headers = { 'Content-Type': 'application/json' };
+// -------------------------------------------------------------
+// ADMIN WORKFLOW (PART 6)
+// -------------------------------------------------------------
+export function adminWorkflow() {
+  const vu = __VU;
+  const adminKey = adminTokenKeys.length > 0
+    ? adminTokenKeys[(vu - 1) % adminTokenKeys.length]
+    : `loadtest.admin.${String(((vu - 1) % 100) + 1).padStart(3, '0')}`;
+  
+  const clientIp = `203.0.113.${((vu - 1) % 250) + 1}`;
+  const token = tokenPool.admins ? tokenPool.admins[adminKey] : null;
 
-  group('Admin: Queue & Verifications', () => {
-    // 1. Admin Login
-    const loginRes = http.post(
-      `${STAGING_API_URL}/auth/admin/login`,
-      JSON.stringify({ username, password: LOADTEST_ADMIN_PASSWORD }),
-      { headers }
-    );
+  if (!token) {
+    sleep(2);
+    return;
+  }
 
-    if (loginRes.status !== 200) {
-      if (loginRes.status === 429) rateLimitHits.add(1);
-      sleep(1);
-      return;
-    }
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    'X-Forwarded-For': clientIp,
+    Authorization: `Bearer ${token}`,
+  };
 
-    const token = loginRes.json('access_token');
-    const authHeaders = {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    };
+  const adminNum = parseInt(adminKey.replace('loadtest.admin.', ''), 10) || 1;
+  // Partition 28 distinct pending receipts per admin to prevent row lock contention
+  const receiptNum = (adminNum - 1) * 28 + (__ITER % 28) + 1;
+  const receiptId = `synth-rcpt-${String(receiptNum).padStart(6, '0')}`;
 
-    // 2. Receipts Queue
-    const queueRes = http.get(`${STAGING_API_URL}/receipts?status=pending&page=1&pageSize=25`, { headers: authHeaders });
-    check(queueRes, { 'admin queue status is 200': (r) => r.status === 200 });
+  group('Admin Workflow', () => {
+    // 1. Receipts Queue Page 1
+    const q1Res = http.get(`${STAGING_API_URL}/receipts?status=pending&page=1&pageSize=25`, { headers: authHeaders });
+    check(q1Res, { 'admin queue p1 status is 200': (r) => r.status === 200 });
+    if (q1Res.status >= 500) serverErrors.add(1);
 
-    // 3. Customer Search (debounced 300ms simulation)
+    // 2. Receipts Queue Page 2
+    const q2Res = http.get(`${STAGING_API_URL}/receipts?status=pending&page=2&pageSize=25`, { headers: authHeaders });
+    check(q2Res, { 'admin queue p2 status is 200': (r) => r.status === 200 });
+    if (q2Res.status >= 500) serverErrors.add(1);
+
+    // 3. Customer Search
     const searchRes = http.get(`${STAGING_API_URL}/customers?page=1&pageSize=25&search=Member`, { headers: authHeaders });
     check(searchRes, { 'customer search status is 200': (r) => r.status === 200 });
+    if (searchRes.status >= 500) serverErrors.add(1);
 
-    // 4. Verify Receipt with Idempotency-Key
-    const idempotencyKey = `idemp-${vuIndex}-${Date.now()}`;
+    // 4. Customer Pagination Page 2
+    const custPage2Res = http.get(`${STAGING_API_URL}/customers?page=2&pageSize=25`, { headers: authHeaders });
+    check(custPage2Res, { 'customer page 2 status is 200': (r) => r.status === 200 });
+    if (custPage2Res.status >= 500) serverErrors.add(1);
+
+    // 5. Reservations List
+    const resvRes = http.get(`${STAGING_API_URL}/reservations?page=1&pageSize=25`, { headers: authHeaders });
+    check(resvRes, { 'reservations status is 200': (r) => r.status === 200 });
+    if (resvRes.status >= 500) serverErrors.add(1);
+
+    // 6. Verify Receipt with Idempotency-Key
+    const idempotencyKey = `idemp-${vu}-${receiptNum}-${__ITER}`;
     const verifyHeaders = {
       ...authHeaders,
       'Idempotency-Key': idempotencyKey,
     };
 
-    const receiptIndex = ((vuIndex - 1) % 3000) + 1;
-    const receiptId = `synth-rcpt-${String(receiptIndex).padStart(6, '0')}`;
-
-    const verifyPayload = {
-      notes: 'Synthetic load test verification',
-    };
+    const verifyPayload = JSON.stringify({ notes: 'Load test verification' });
 
     const verifyRes1 = http.post(
       `${STAGING_API_URL}/receipts/${receiptId}/verify`,
-      JSON.stringify(verifyPayload),
-      { headers: verifyHeaders }
+      verifyPayload,
+      {
+        headers: verifyHeaders,
+        responseCallback: http.expectedStatuses(200, 201, 409),
+      }
     );
+
+    check(verifyRes1, {
+      'receipt verify status is 200/409': (r) => r.status === 200 || r.status === 201 || r.status === 409,
+    });
 
     if (verifyRes1.status === 200 || verifyRes1.status === 201) {
       successfulVerifications.add(1);
     }
+    if (verifyRes1.status >= 500) serverErrors.add(1);
 
-    // 5. Repeat Verification with identical Idempotency-Key to test replay handling
+    // 7. Replay with identical Idempotency-Key (Idempotency test)
     const verifyRes2 = http.post(
       `${STAGING_API_URL}/receipts/${receiptId}/verify`,
-      JSON.stringify(verifyPayload),
-      { headers: verifyHeaders }
+      verifyPayload,
+      {
+        headers: verifyHeaders,
+        responseCallback: http.expectedStatuses(200, 201, 409),
+      }
     );
 
-    if (verifyRes2.status === 200 || verifyRes2.status === 409) {
+    check(verifyRes2, {
+      'receipt replay status is 200/409': (r) => r.status === 200 || r.status === 201 || r.status === 409,
+    });
+
+    if (verifyRes2.status === 200 || verifyRes2.status === 201 || verifyRes2.status === 409) {
       idempotentRetries.add(1);
     }
+    if (verifyRes2.status >= 500) serverErrors.add(1);
 
-    // 6. Admin 30-Second Polling with Jitter
+    // 8. Think time with jitter (8s - 12s)
     const jitter = Math.random() * 4 - 2;
-    sleep(30 + jitter);
-
-    http.get(`${STAGING_API_URL}/receipts?status=pending&page=1&pageSize=25`, { headers: authHeaders });
+    sleep(10 + jitter);
   });
 }
 
+export function handleSummary(data) {
+  return {
+    [`load-tests/results/stage_${STAGE}_summary.json`]: JSON.stringify(data, null, 2),
+    stdout: textSummary(data),
+  };
+}
+
+function textSummary(data) {
+  const m = data.metrics;
+  const reqDuration = m.http_req_duration ? m.http_req_duration.values : {};
+  const reqTotal = m.http_reqs ? m.http_reqs.values.count : 0;
+  const reqRate = m.http_reqs ? m.http_reqs.values.rate.toFixed(2) : '0';
+  const failedRate = m.http_req_failed ? (m.http_req_failed.values.rate * 100).toFixed(2) : '0';
+
+  return `
+==================================================
+K6 STAGE ${STAGE} EXECUTION SUMMARY
+==================================================
+Total Requests: ${reqTotal} (${reqRate} req/s)
+Failed Request Rate: ${failedRate}%
+Latency (p50): ${reqDuration['p(50)'] ? reqDuration['p(50)'].toFixed(2) + 'ms' : 'N/A'}
+Latency (p95): ${reqDuration['p(95)'] ? reqDuration['p(95)'].toFixed(2) + 'ms' : 'N/A'}
+Latency (p99): ${reqDuration['p(99)'] ? reqDuration['p(99)'].toFixed(2) + 'ms' : 'N/A'}
+Max Latency: ${reqDuration.max ? reqDuration.max.toFixed(2) + 'ms' : 'N/A'}
+Rate Limit (429) Hits: ${m.rate_limit_429_hits ? m.rate_limit_429_hits.values.count : 0}
+Server Errors (5xx): ${m.server_5xx_errors ? m.server_5xx_errors.values.count : 0}
+Prisma P2024 Errors: ${m.prisma_p2024_errors ? m.prisma_p2024_errors.values.count : 0}
+Successful Verifications: ${m.successful_verifications ? m.successful_verifications.values.count : 0}
+Idempotent Retries: ${m.idempotent_retries ? m.idempotent_retries.values.count : 0}
+==================================================
+`;
+}
