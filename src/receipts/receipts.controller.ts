@@ -23,6 +23,9 @@ import { VerifyReceiptDto } from './dto/verify-receipt.dto';
 import { RejectReceiptDto } from './dto/reject-receipt.dto';
 import { CancelReceiptDto } from './dto/cancel-receipt.dto';
 import { RecordManualPaymentDto } from './dto/record-manual-payment.dto';
+import { CreateManualReceiptDto } from './dto/create-manual-receipt.dto';
+import { CancelManualReceiptDto } from './dto/cancel-manual-receipt.dto';
+import { QueryManualReceiptsDto } from './dto/query-manual-receipts.dto';
 import { Public } from '../auth/decorators/public.decorator';
 import { Throttle } from '@nestjs/throttler';
 import { AddressOnlyThrottle } from '../common/decorators/address-only-throttle.decorator';
@@ -98,6 +101,58 @@ export class ReceiptsController {
   ) {
     return this.receiptsService.getBalloonPreview(bookingId, plotId, amount, session, customerId);
   }
+
+  // ── Standalone Member-Independent Manual Receipts Endpoints ─────────────
+  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  @Post('manual')
+  @HttpCode(HttpStatus.OK)
+  async createManualReceipt(
+    @Body() dto: CreateManualReceiptDto,
+    @CurrentSession() session: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    if (!idempotencyKey || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
+      throw new BadRequestException({
+        error: 'MISSING_IDEMPOTENCY_KEY',
+        message: 'Idempotency-Key header is required for issuing manual receipts.',
+      });
+    }
+    return this.receiptsService.createManualReceipt(dto, session, idempotencyKey.trim());
+  }
+
+  @Get('manual')
+  async getManualReceipts(
+    @Query() query: QueryManualReceiptsDto,
+    @CurrentSession() session: any,
+  ) {
+    return this.receiptsService.getManualReceipts(query, session);
+  }
+
+  @Get('manual/:id')
+  async getManualReceiptById(
+    @Param('id') id: string,
+    @CurrentSession() session: any,
+  ) {
+    return this.receiptsService.getManualReceiptById(id, session);
+  }
+
+  @Post('manual/:id/cancel')
+  @HttpCode(HttpStatus.OK)
+  async cancelManualReceipt(
+    @Param('id') id: string,
+    @Body() dto: CancelManualReceiptDto,
+    @CurrentSession() session: any,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    if (!idempotencyKey || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
+      throw new BadRequestException({
+        error: 'MISSING_IDEMPOTENCY_KEY',
+        message: 'Idempotency-Key header is required for manual receipt cancellation.',
+      });
+    }
+    return this.receiptsService.cancelManualReceipt(id, dto, session, idempotencyKey.trim());
+  }
+
 
   @Get(':id/file')
   async getReceiptFile(

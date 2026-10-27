@@ -16,12 +16,20 @@ import { VerifyReceiptDto } from './dto/verify-receipt.dto';
 import { RejectReceiptDto } from './dto/reject-receipt.dto';
 import { CancelReceiptDto } from './dto/cancel-receipt.dto';
 import { RecordManualPaymentDto } from './dto/record-manual-payment.dto';
+import { CreateManualReceiptDto } from './dto/create-manual-receipt.dto';
+import { CancelManualReceiptDto } from './dto/cancel-manual-receipt.dto';
+import { QueryManualReceiptsDto } from './dto/query-manual-receipts.dto';
 import { Prisma, ReceiptStatus, PlotStatus } from '@prisma/client';
 
 import { StorageService } from '../storage/storage.service';
 import { allocateBalloon, PaymentRecordRow } from './balloon-engine';
 import { updatePlotStatus, maybeAllotIfFullyPaid } from '../plots/update-plot-status';
 import { generateSlipNumber } from './receipt-number.generator';
+import {
+  buildManualReceiptCanonicalString,
+  generateSecurityHash,
+} from './manual-receipt-hashing';
+import { formatAmountInWords } from './amount-in-words.util';
 
 export function stripRoleFromOfficerName(name?: string | null): string {
   if (!name) return '';
@@ -2672,7 +2680,116 @@ export class ReceiptsService {
         }
 
         if (!receipt) {
-          return null;
+          // Fallback lookup in standalone ManualReceipt
+          let manual = await tx.manualReceipt.findUnique({
+            where: { slipNumber: cleanSlipNumber },
+          });
+
+          if (!manual && cleanSlipNumber.toUpperCase() !== cleanSlipNumber) {
+            manual = await tx.manualReceipt.findUnique({
+              where: { slipNumber: cleanSlipNumber.toUpperCase() },
+            });
+          }
+
+          if (!manual) {
+            manual = await tx.manualReceipt.findFirst({
+              where: { slipNumber: { equals: cleanSlipNumber, mode: 'insensitive' } },
+            });
+          }
+
+          if (!manual) {
+            manual = await tx.manualReceipt.findUnique({
+              where: { verificationToken: cleanSlipNumber },
+            });
+          }
+
+          if (!manual) {
+            return null;
+          }
+
+          // Cryptographic HMAC integrity check for manual receipt
+          const canonicalString = buildManualReceiptCanonicalString({
+            slipNumber: manual.slipNumber,
+            receiptDate: manual.receiptDate,
+            paymentMode: manual.paymentMode,
+            bankName: manual.bankName,
+            transactionReference: manual.transactionReference,
+            depositDate: manual.depositDate,
+            memberName: manual.memberName,
+            fatherOrHusbandName: manual.fatherOrHusbandName,
+            cnic: manual.cnic,
+            membershipNumber: manual.membershipNumber,
+            bookingOrFileNumber: manual.bookingOrFileNumber,
+            plotNumber: manual.plotNumber,
+            blockName: manual.blockName,
+            plotSize: manual.plotSize,
+            plotType: manual.plotType,
+            paymentCategory: manual.paymentCategory,
+            otherCategoryLabel: manual.otherCategoryLabel,
+            membershipPlan: manual.membershipPlan,
+            onAccountOf: manual.onAccountOf,
+            amount: manual.amount,
+            amountInWords: manual.amountInWords,
+            issuedByAdminId: manual.issuedByAdminId,
+            issuedByName: manual.issuedByName,
+            issuedAt: manual.issuedAt,
+          });
+
+          let secretForVersion = process.env.RECEIPT_HMAC_SECRET_V1?.trim() || 'primeview_default_secret_hmac_v1';
+          const computedHash = computeReceiptHmac(canonicalString, secretForVersion);
+          const isMatch = timingSafeCompare(manual.integrityHash, computedHash);
+
+          if (!isMatch) {
+            return {
+              exists: true,
+              status: 'integrity_mismatch',
+              slipNumber: manual.slipNumber || cleanSlipNumber,
+            };
+          }
+
+          if (manual.status === 'cancelled') {
+            return {
+              exists: true,
+              status: 'cancelled',
+              slipNumber: manual.slipNumber,
+              cancelledAt: manual.cancelledAt,
+            };
+          }
+
+          const rawCnic = manual.cnic || '';
+          const cnicDigits = rawCnic.replace(/\D/g, '');
+          const maskedCnic = cnicDigits.length >= 4
+            ? `***********${cnicDigits.slice(-4)}`
+            : (rawCnic ? `***********${rawCnic}` : null);
+
+          const paymentDateVal = manual.receiptDate;
+          const paymentDate = paymentDateVal
+            ? (paymentDateVal instanceof Date ? paymentDateVal.toISOString().split('T')[0] : String(paymentDateVal).split('T')[0])
+            : null;
+
+          return {
+            exists: true,
+            status: 'verified',
+            slipNumber: manual.slipNumber,
+            memberDisplayName: manual.memberName,
+            customerName: manual.memberName,
+            cnic: maskedCnic,
+            membershipNo: manual.membershipNumber ?? null,
+            plotNumber: manual.plotNumber ?? null,
+            blockName: manual.blockName ?? null,
+            plotSize: manual.plotSize ?? null,
+            plotCategory: manual.plotType ?? null,
+            category: manual.paymentCategory === 'Other' && manual.otherCategoryLabel
+              ? `Other: ${manual.otherCategoryLabel}`
+              : manual.paymentCategory,
+            amount: manual.amount,
+            paymentDate,
+            issuer: stripRoleFromOfficerName(manual.issuedByName) || null,
+            securityHash: manual.securityHash || null,
+            securityHashDisplay: manual.integrityHash ? manual.integrityHash.substring(0, 16) : manual.securityHash,
+            hashKeyVersion: manual.hashKeyVersion,
+            receiptType: 'manual',
+          };
         }
 
         // Determine if one_time or installment
@@ -3067,5 +3184,533 @@ export class ReceiptsService {
       cleanIdempotencyKey,
     );
   }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // STANDALONE MANUAL PAYMENT RECEIPTS (MEMBER-INDEPENDENT)
+  // ──────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Issue a standalone Manual Payment Receipt.
+   * Completely independent of customer, plot, booking, or installment schedules.
+   */
+  async createManualReceipt(
+    dto: CreateManualReceiptDto,
+    session: any,
+    idempotencyKey: string,
+  ) {
+    if (session.role === 'sub_admin') {
+      const hasAuth = Boolean(session.permissions?.can_verify_receipts);
+      if (!hasAuth) {
+        throw new ForbiddenException({
+          error: 'ACCESS_DENIED',
+          message: 'Insufficient administrative privileges to issue manual receipts.',
+        });
+      }
+    } else if (session.role !== 'super_admin') {
+      throw new ForbiddenException({
+        error: 'ACCESS_DENIED',
+        message: 'Insufficient administrative privileges.',
+      });
+    }
+
+    // Validation
+    const memberName = dto.memberName?.trim();
+    if (!memberName) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'Member name is required' });
+    }
+
+    const amount = Math.round(Number(dto.amount) || 0);
+    if (amount <= 0) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'Amount must be greater than 0' });
+    }
+    if (amount > 500000000) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'Amount exceeds sensible maximum of PKR 500,000,000' });
+    }
+
+    if (!['Cash', 'Bank', 'Cheque'].includes(dto.paymentMode)) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'paymentMode must be Cash, Bank, or Cheque' });
+    }
+
+    if (dto.paymentMode === 'Bank' || dto.paymentMode === 'Cheque') {
+      if (!dto.bankName || !dto.bankName.trim()) {
+        throw new BadRequestException({ error: 'INVALID_INPUT', message: 'Bank name is required for Bank and Cheque payments' });
+      }
+    }
+
+    const receiptDateStr = String(dto.receiptDate).trim();
+    if (!receiptDateStr || !/^\d{4}-\d{2}-\d{2}/.test(receiptDateStr)) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'receiptDate must be in YYYY-MM-DD format' });
+    }
+    const todayPkt = new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString().split('T')[0];
+    if (receiptDateStr.split('T')[0] > todayPkt) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'Receipt date cannot be in the future (PKT)' });
+    }
+
+    if (dto.paymentCategory === 'Other') {
+      if (!dto.otherCategoryLabel || !dto.otherCategoryLabel.trim()) {
+        throw new BadRequestException({ error: 'INVALID_INPUT', message: 'Other category label is required when Other is selected' });
+      }
+      if (dto.otherCategoryLabel.trim().length > 40) {
+        throw new BadRequestException({ error: 'INVALID_INPUT', message: 'Other category label cannot exceed 40 characters' });
+      }
+    }
+
+    if (!dto.onAccountOf || !dto.onAccountOf.trim()) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'On Account Of line is required' });
+    }
+    if (dto.onAccountOf.trim().length > 80) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'On Account Of line cannot exceed 80 characters' });
+    }
+
+    const cleanIdempotencyKey = (idempotencyKey || '').trim();
+    if (!cleanIdempotencyKey) {
+      throw new BadRequestException({ error: 'MISSING_IDEMPOTENCY_KEY', message: 'Idempotency-Key header is required' });
+    }
+
+    const requestHash = crypto.createHash('sha256').update(JSON.stringify(dto)).digest('hex');
+
+    return await this.prisma.withScopedSession(session, async (tx) => {
+      // 1. Check idempotency
+      let idempRow = await tx.receiptApprovalIdempotency.findUnique({
+        where: { key: cleanIdempotencyKey },
+      });
+
+      if (idempRow) {
+        if (idempRow.status === 'SUCCEEDED' && idempRow.response) {
+          return idempRow.response;
+        }
+        if (idempRow.requestHash && idempRow.requestHash !== requestHash) {
+          throw new ConflictException({
+            error: 'IDEMPOTENCY_PAYLOAD_MISMATCH',
+            message: 'Same idempotency key cannot be used with different request payload.',
+          });
+        }
+      } else {
+        try {
+          idempRow = await tx.receiptApprovalIdempotency.create({
+            data: {
+              key: cleanIdempotencyKey,
+              receiptId: 'manual-pending',
+              status: 'PROCESSING',
+              requestHash,
+            },
+          });
+        } catch (createErr: any) {
+          if (createErr.code === 'P2002' || createErr.message?.includes('unique') || createErr.message?.includes('duplicate key')) {
+            idempRow = await tx.receiptApprovalIdempotency.findUnique({
+              where: { key: cleanIdempotencyKey },
+            });
+            if (idempRow?.status === 'SUCCEEDED' && idempRow?.response) {
+              return idempRow.response;
+            }
+          } else {
+            throw createErr;
+          }
+        }
+      }
+
+      // 2. Reserve slip number (3 attempts with collision check on both tables)
+      const formatVersion = Number(process.env.RECEIPT_NUMBER_FORMAT_VERSION || '1');
+      const year = new Date().getFullYear();
+      let slipNumber: string | null = null;
+      let reservationId: string | null = null;
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const candidate = formatVersion === 2
+          ? generateSlipNumber(year)
+          : `PV-SLIP-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+        const inSubmissions = await tx.receiptSubmission.findUnique({
+          where: { slipNumber: candidate },
+          select: { id: true },
+        });
+        const inManual = await tx.manualReceipt.findUnique({
+          where: { slipNumber: candidate },
+          select: { id: true },
+        });
+
+        if (inSubmissions || inManual) {
+          if (attempt === 3) {
+            throw new ServiceUnavailableException({
+              error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
+              message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
+            });
+          }
+          continue;
+        }
+
+        try {
+          const resRow = await tx.receiptNumberReservation.create({
+            data: {
+              slipNumber: candidate,
+              status: 'RESERVED',
+            },
+          });
+          slipNumber = candidate;
+          reservationId = resRow.id;
+          break;
+        } catch (resErr: any) {
+          if (resErr.code === 'P2002' || resErr.message?.includes('unique') || resErr.message?.includes('duplicate key')) {
+            if (attempt === 3) {
+              throw new ServiceUnavailableException({
+                error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
+                message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
+              });
+            }
+            continue;
+          }
+          throw resErr;
+        }
+      }
+
+      if (!slipNumber || !reservationId) {
+        throw new ServiceUnavailableException({
+          error: 'SLIP_NUMBER_RESERVATION_FAILED',
+          message: 'Failed to reserve an official slip number.',
+        });
+      }
+
+      // 3. Security Hash & Verification Token
+      const securityHash = generateSecurityHash();
+      const verificationToken = crypto.randomBytes(32).toString('base64url');
+      const rawOrigin = process.env.PUBLIC_RECEIPT_VERIFY_ORIGIN?.trim()?.replace(/\/$/, '') || 'http://localhost:3000';
+      const verifyOrigin = (rawOrigin && !rawOrigin.includes('192.168.1.4')) ? rawOrigin : 'http://localhost:3000';
+      const qrTarget = `${verifyOrigin}/verify/${verificationToken}`;
+
+      const issuedByName = stripRoleFromOfficerName(session.fullName || session.username || 'Admin') || 'Admin';
+      const issuedByAdminId = session.adminId || session.username || 'admin';
+      const amountInWords = formatAmountInWords(amount);
+      const now = new Date();
+      const receiptDate = new Date(dto.receiptDate);
+      const depositDate = dto.depositDate ? new Date(dto.depositDate) : null;
+
+      // 4. Create ManualReceipt
+      const manualReceipt = await tx.manualReceipt.create({
+        data: {
+          slipNumber,
+          slipNumberFormatVersion: formatVersion,
+          securityHash,
+          integrityHash: 'TEMP',
+          hashKeyVersion: 1,
+          verificationToken,
+          qrTarget,
+          status: 'issued',
+          receiptDate,
+          paymentMode: dto.paymentMode,
+          bankName: dto.bankName?.trim() || null,
+          transactionReference: dto.transactionReference?.trim() || null,
+          depositDate,
+          memberName,
+          fatherOrHusbandName: dto.fatherOrHusbandName?.trim() || null,
+          cnic: dto.cnic?.trim() || null,
+          membershipNumber: dto.membershipNumber?.trim() || null,
+          bookingOrFileNumber: dto.bookingOrFileNumber?.trim() || null,
+          plotNumber: dto.plotNumber?.trim() || null,
+          blockName: dto.blockName?.trim() || null,
+          plotSize: dto.plotSize?.trim() || null,
+          plotType: dto.plotType?.trim() || null,
+          paymentCategory: dto.paymentCategory.trim(),
+          otherCategoryLabel: dto.otherCategoryLabel?.trim() || null,
+          membershipPlan: dto.membershipPlan?.trim() || null,
+          onAccountOf: dto.onAccountOf.trim(),
+          amount,
+          amountInWords,
+          issuedByAdminId,
+          issuedByName,
+          issuedAt: now,
+        },
+      });
+
+      // 5. Build canonical string and compute HMAC
+      const canonicalString = buildManualReceiptCanonicalString({
+        slipNumber: manualReceipt.slipNumber,
+        receiptDate: manualReceipt.receiptDate,
+        paymentMode: manualReceipt.paymentMode,
+        bankName: manualReceipt.bankName,
+        transactionReference: manualReceipt.transactionReference,
+        depositDate: manualReceipt.depositDate,
+        memberName: manualReceipt.memberName,
+        fatherOrHusbandName: manualReceipt.fatherOrHusbandName,
+        cnic: manualReceipt.cnic,
+        membershipNumber: manualReceipt.membershipNumber,
+        bookingOrFileNumber: manualReceipt.bookingOrFileNumber,
+        plotNumber: manualReceipt.plotNumber,
+        blockName: manualReceipt.blockName,
+        plotSize: manualReceipt.plotSize,
+        plotType: manualReceipt.plotType,
+        paymentCategory: manualReceipt.paymentCategory,
+        otherCategoryLabel: manualReceipt.otherCategoryLabel,
+        membershipPlan: manualReceipt.membershipPlan,
+        onAccountOf: manualReceipt.onAccountOf,
+        amount: manualReceipt.amount,
+        amountInWords: manualReceipt.amountInWords,
+        issuedByAdminId: manualReceipt.issuedByAdminId,
+        issuedByName: manualReceipt.issuedByName,
+        issuedAt: manualReceipt.issuedAt,
+      });
+
+      const hmacSecret = process.env.RECEIPT_HMAC_SECRET_V1?.trim() || 'primeview_default_secret_hmac_v1';
+      const integrityHash = computeReceiptHmac(canonicalString, hmacSecret);
+
+      const finalRecord = await tx.manualReceipt.update({
+        where: { id: manualReceipt.id },
+        data: { integrityHash },
+      });
+
+      // 6. Consume reservation
+      await tx.receiptNumberReservation.update({
+        where: { id: reservationId },
+        data: { status: 'CONSUMED', receiptId: finalRecord.id },
+      });
+
+      // 7. Audit Entry
+      await tx.auditEntry.create({
+        data: {
+          actorId: session.adminId || session.username,
+          actorName: session.fullName || session.username,
+          actorRole: session.role,
+          action: 'MANUAL_RECEIPT_ISSUED',
+          entityType: 'manual_receipt',
+          entityId: finalRecord.id,
+          details: `Issued manual payment receipt ${finalRecord.slipNumber} for Member ${finalRecord.memberName} - PKR ${Number(finalRecord.amount).toLocaleString()}`,
+          newValue: {
+            slipNumber: finalRecord.slipNumber,
+            securityHash: finalRecord.securityHash,
+            memberName: finalRecord.memberName,
+            amount: finalRecord.amount,
+            paymentMode: finalRecord.paymentMode,
+            issuedByName: finalRecord.issuedByName,
+          },
+        },
+      });
+
+      // 8. Update Idempotency record
+      await tx.receiptApprovalIdempotency.update({
+        where: { key: cleanIdempotencyKey },
+        data: {
+          status: 'SUCCEEDED',
+          receiptId: finalRecord.id,
+          response: finalRecord as any,
+        },
+      });
+
+      return finalRecord;
+    });
+  }
+
+  /**
+   * List Manual Receipts with pagination, status filter, and multi-field search.
+   */
+  async getManualReceipts(query: QueryManualReceiptsDto, session: any) {
+    if (session.role === 'sub_admin') {
+      const hasAuth = Boolean(session.permissions?.can_verify_receipts);
+      if (!hasAuth) {
+        throw new ForbiddenException({
+          error: 'ACCESS_DENIED',
+          message: 'Insufficient administrative privileges to view manual receipts.',
+        });
+      }
+    } else if (session.role !== 'super_admin') {
+      throw new ForbiddenException({
+        error: 'ACCESS_DENIED',
+        message: 'Insufficient administrative privileges.',
+      });
+    }
+
+    const page = Math.max(1, Number(query.page) || 1);
+    const pageSize = Math.min(100, Math.max(1, Number(query.pageSize) || 10));
+    const skip = (page - 1) * pageSize;
+
+    const where: any = {};
+    if (query.status && query.status !== 'all') {
+      where.status = query.status;
+    }
+
+    if (query.search && query.search.trim()) {
+      const q = query.search.trim();
+      where.OR = [
+        { slipNumber: { contains: q, mode: 'insensitive' } },
+        { memberName: { contains: q, mode: 'insensitive' } },
+        { cnic: { contains: q, mode: 'insensitive' } },
+        { transactionReference: { contains: q, mode: 'insensitive' } },
+      ];
+    }
+
+    return await this.prisma.withScopedSession(session, async (tx) => {
+      const [total, data] = await Promise.all([
+        tx.manualReceipt.count({ where }),
+        tx.manualReceipt.findMany({
+          where,
+          select: {
+            id: true,
+            slipNumber: true,
+            receiptDate: true,
+            memberName: true,
+            amount: true,
+            paymentMode: true,
+            bankName: true,
+            transactionReference: true,
+            paymentCategory: true,
+            otherCategoryLabel: true,
+            issuedByName: true,
+            status: true,
+            createdAt: true,
+            cancelledAt: true,
+          },
+          orderBy: { createdAt: 'desc' },
+          skip,
+          take: pageSize,
+        }),
+      ]);
+
+      return {
+        data,
+        total,
+        page,
+        pageSize,
+        totalPages: Math.ceil(total / pageSize),
+      };
+    });
+  }
+
+  /**
+   * Get single Manual Receipt by ID or slip number for full A4 view.
+   */
+  async getManualReceiptById(id: string, session: any) {
+    if (session.role === 'sub_admin') {
+      const hasAuth = Boolean(session.permissions?.can_verify_receipts);
+      if (!hasAuth) {
+        throw new ForbiddenException({
+          error: 'ACCESS_DENIED',
+          message: 'Insufficient administrative privileges.',
+        });
+      }
+    } else if (session.role !== 'super_admin') {
+      throw new ForbiddenException({
+        error: 'ACCESS_DENIED',
+        message: 'Insufficient administrative privileges.',
+      });
+    }
+
+    return await this.prisma.withScopedSession(session, async (tx) => {
+      const receipt = await tx.manualReceipt.findFirst({
+        where: {
+          OR: [{ id }, { slipNumber: id }],
+        },
+      });
+
+      if (!receipt) {
+        throw new NotFoundException({
+          error: 'NOT_FOUND',
+          message: `Manual receipt ${id} not found.`,
+        });
+      }
+
+      return receipt;
+    });
+  }
+
+  /**
+   * Cancel an issued Manual Receipt.
+   * Reason and Idempotency-Key are required. Status becomes cancelled.
+   */
+  async cancelManualReceipt(
+    id: string,
+    dto: CancelManualReceiptDto,
+    session: any,
+    idempotencyKey: string,
+  ) {
+    if (session.role === 'sub_admin') {
+      const hasAuth = Boolean(session.permissions?.can_verify_receipts);
+      if (!hasAuth) {
+        throw new ForbiddenException({
+          error: 'ACCESS_DENIED',
+          message: 'Insufficient administrative privileges to cancel manual receipts.',
+        });
+      }
+    } else if (session.role !== 'super_admin') {
+      throw new ForbiddenException({
+        error: 'ACCESS_DENIED',
+        message: 'Insufficient administrative privileges.',
+      });
+    }
+
+    if (!dto.reason || !dto.reason.trim()) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'Cancellation reason is required' });
+    }
+
+    const cleanIdempotencyKey = (idempotencyKey || '').trim();
+    if (!cleanIdempotencyKey) {
+      throw new BadRequestException({ error: 'MISSING_IDEMPOTENCY_KEY', message: 'Idempotency-Key header is required' });
+    }
+
+    const requestHash = crypto.createHash('sha256').update(JSON.stringify({ id, reason: dto.reason.trim() })).digest('hex');
+
+    return await this.prisma.withScopedSession(session, async (tx) => {
+      // Check idempotency first
+      let idempRow = await tx.receiptApprovalIdempotency.findUnique({
+        where: { key: cleanIdempotencyKey },
+      });
+
+      if (idempRow && idempRow.status === 'SUCCEEDED' && idempRow.response) {
+        return idempRow.response;
+      }
+
+      const receipt = await tx.manualReceipt.findUnique({ where: { id } });
+      if (!receipt) {
+        throw new NotFoundException({ error: 'NOT_FOUND', message: `Manual receipt with ID ${id} not found.` });
+      }
+
+      if (receipt.status === 'cancelled') {
+        throw new ConflictException({ error: 'ALREADY_CANCELLED', message: 'This manual receipt has already been cancelled.' });
+      }
+
+      const now = new Date();
+      const updated = await tx.manualReceipt.update({
+        where: { id },
+        data: {
+          status: 'cancelled',
+          cancelledAt: now,
+          cancelReason: dto.reason.trim(),
+          cancelledByAdminId: session.adminId || session.username,
+        },
+      });
+
+      await tx.auditEntry.create({
+        data: {
+          actorId: session.adminId || session.username,
+          actorName: session.fullName || session.username,
+          actorRole: session.role,
+          action: 'MANUAL_RECEIPT_CANCELLED',
+          entityType: 'manual_receipt',
+          entityId: id,
+          details: `Manual receipt ${receipt.slipNumber} cancelled by ${session.fullName || session.username}: ${dto.reason.trim()}`,
+          newValue: {
+            status: 'cancelled',
+            cancelledAt: now,
+            cancelReason: dto.reason.trim(),
+          },
+        },
+      });
+
+      await tx.receiptApprovalIdempotency.upsert({
+        where: { key: cleanIdempotencyKey },
+        create: {
+          key: cleanIdempotencyKey,
+          receiptId: id,
+          status: 'SUCCEEDED',
+          requestHash,
+          response: updated as any,
+        },
+        update: {
+          status: 'SUCCEEDED',
+          response: updated as any,
+        },
+      });
+
+      return updated;
+    });
+  }
 }
+
 
