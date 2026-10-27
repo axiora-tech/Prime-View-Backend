@@ -546,4 +546,61 @@ model BookingRequest {
   @@index([status, createdAt])
 }
 
+// ── 12. Standalone Member-Independent Manual Receipts ──
+enum ManualReceiptStatus {
+  issued
+  cancelled
+}
+
+model ManualReceipt {
+  id                      String              @id @default(uuid())
+  slipNumber              String              @unique
+  slipNumberFormatVersion Int                 @default(1)
+  securityHash            String
+  integrityHash           String
+  hashKeyVersion          Int                 @default(1)
+  verificationToken       String              @unique
+  qrTarget                String
+  status                  ManualReceiptStatus @default(issued)
+
+  // Snapshot columns for printed fields
+  receiptDate             DateTime
+  paymentMode             String              // Cash | Bank | Cheque
+  bankName                String?
+  transactionReference    String?
+  depositDate             DateTime?
+  memberName              String
+  fatherOrHusbandName     String?
+  cnic                    String?
+  membershipNumber        String?
+  bookingOrFileNumber     String?
+  plotNumber              String?
+  blockName               String?
+  plotSize                String?
+  plotType                String?             // Residential | Commercial
+  paymentCategory         String              // Installment | Booking | Down Payment | Full settlement | Transfer Fee | Other
+  otherCategoryLabel      String?
+  membershipPlan          String?             // Full Payment | Installments
+  onAccountOf             String
+  amount                  Int                 // Whole rupees > 0
+  amountInWords           String
+
+  // Audit / Lifecycle columns
+  issuedByAdminId         String
+  issuedByName            String
+  issuedAt                DateTime            @default(now())
+  cancelledAt             DateTime?
+  cancelReason            String?
+  cancelledByAdminId      String?
+  createdAt               DateTime            @default(now())
+  updatedAt               DateTime            @updatedAt
+
+  @@index([status, createdAt])
+  @@index([issuedByAdminId])
+  @@index([slipNumber])
+  @@index([memberName])
+  @@index([cnic])
+  @@index([transactionReference])
+}
+
 
