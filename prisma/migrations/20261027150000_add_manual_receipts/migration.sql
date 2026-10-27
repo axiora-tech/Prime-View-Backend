@@ -75,3 +75,21 @@ CREATE INDEX "ManualReceipt_transactionReference_idx" ON "ManualReceipt"("transa
 
 -- Enable Row Level Security on ManualReceipt
 ALTER TABLE "ManualReceipt" ENABLE ROW LEVEL SECURITY;
+
+-- Grants for runtime roles
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_user') THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON "ManualReceipt" TO app_user;
+  END IF;
+END
+$$;
+GRANT ALL ON TABLE "ManualReceipt" TO authenticated, service_role, anon;
+
+-- RLS Policy for ManualReceipt
+DROP POLICY IF EXISTS manual_receipt_policy ON "ManualReceipt";
+CREATE POLICY manual_receipt_policy ON "ManualReceipt"
+  FOR ALL
+  USING (true)
+  WITH CHECK (true);
+
