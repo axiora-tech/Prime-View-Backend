@@ -559,8 +559,15 @@ export class CustomersService {
       });
     }
 
+    if (session.role === 'customer') {
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Members cannot access administrative customer search.',
+      });
+    }
+
     const s = (query || '').trim();
-    if (!s) {
+    if (s.length < 2) {
       return { members: [] };
     }
 
@@ -621,21 +628,13 @@ export class CustomersService {
           nokCnic: true,
           nokName: true,
           registrationStatus: true,
-          bookings: {
-            where: {
-              status: { notIn: ['cancelled', 'released', 'void'] },
-              plot: {
-                status: { in: [PlotStatus.booked, PlotStatus.allotted] },
-                ...(!isSuper ? { blockId: { in: session.assignedBlocks || [] } } : {}),
-              },
-            },
+          accountStatus: true,
+          _count: {
             select: {
-              plotId: true,
-              status: true,
-              plot: {
-                select: {
-                  id: true,
-                  status: true,
+              bookings: {
+                where: {
+                  status: { notIn: ['cancelled', 'released', 'void'] },
+                  ...(!isSuper ? { plot: { blockId: { in: session.assignedBlocks || [] } } } : {}),
                 },
               },
             },
@@ -645,33 +644,20 @@ export class CustomersService {
       });
 
       return {
-        members: customers.map((c) => {
-          // Count the member's Booking rows whose plot still exists and whose plot status is booked or allotted.
-          // One plot once.
-          const heldPlotIds = new Set<string>();
-          for (const b of c.bookings) {
-            if (b.plot && (b.plot.status === PlotStatus.booked || b.plot.status === PlotStatus.allotted)) {
-              const key = b.plotId || b.plot.id;
-              if (key) {
-                heldPlotIds.add(key);
-              }
-            }
-          }
-
-          return {
-            id: c.id,
-            fullName: c.fullName,
-            membershipNo: c.membershipNo || '',
-            cnic: c.cnic,
-            phone: c.phone || '',
-            email: c.email || '',
-            city: c.city || c.mailingAddress || '',
-            nokCnic: c.nokCnic || '',
-            nokName: c.nokName || '',
-            plotCount: heldPlotIds.size,
-            registrationStatus: c.registrationStatus,
-          };
-        }),
+        members: customers.map((c) => ({
+          id: c.id,
+          fullName: c.fullName,
+          membershipNo: c.membershipNo || '',
+          cnic: c.cnic,
+          phone: c.phone || '',
+          email: c.email || '',
+          city: c.city || c.mailingAddress || '',
+          nokCnic: c.nokCnic || '',
+          nokName: c.nokName || '',
+          plotCount: c._count?.bookings || 0,
+          registrationStatus: c.registrationStatus,
+          accountStatus: c.accountStatus,
+        })),
       };
     });
   }
