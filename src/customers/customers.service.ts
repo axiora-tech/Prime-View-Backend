@@ -242,7 +242,10 @@ export class CustomersService {
           whereClause.accountStatus = 'suspended';
           break;
         case 'strikes':
-          whereClause.strikeCount = { gt: 0 };
+          whereClause.OR = [
+            { strikeCount: { gt: 0 } },
+            { strikes: { some: {} } },
+          ];
           break;
       }
     }
@@ -300,9 +303,10 @@ export class CustomersService {
               assignedBy: true,
             },
             orderBy: { assignedAt: 'desc' },
+            take: 1,
           },
           _count: {
-            select: { strikes: true }
+            select: { strikes: true, bookings: true }
           },
           bookings: {
             select: {

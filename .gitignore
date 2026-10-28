@@ -27,3 +27,5 @@ Thumbs.db
 /*.ts
 /*.js
 !index.js
+scratch/
+

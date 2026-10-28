@@ -1,6 +1,6 @@
 import { Injectable, ForbiddenException, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { PlotCategory, PlotStatus } from '@prisma/client';
+import { Prisma, PlotCategory } from '@prisma/client';
 
 export interface SalesHistoryFilters {
   datePreset?: 'today' | 'yesterday' | 'last_7_days' | 'last_30_days' | 'this_month' | 'all';
@@ -72,262 +72,321 @@ export class SalesService {
       }
 
       return await this.prisma.withScopedSession(session, async (tx) => {
-        // 2. Fetch admin users to resolve officer names
-        const adminUsers = await tx.adminUser.findMany({
-          select: {
-            id: true,
-            username: true,
-            fullName: true,
-            role: true,
-          },
-        });
+        // ── Pagination params ──
+        const page = Math.max(1, Number(filters.page) || 1);
+        const pageSize = Math.min(Math.max(1, Number(filters.pageSize) || 10), 10000);
+        const offset = (page - 1) * pageSize;
 
-        const adminMap = new Map<string, { id: string; username: string; fullName: string; role: 'super_admin' | 'sub_admin' }>();
-        for (const u of adminUsers) {
-          const role: 'super_admin' | 'sub_admin' = u.role === 'super_admin' ? 'super_admin' : 'sub_admin';
-          const info = { id: u.id, username: u.username, fullName: u.fullName, role };
-          adminMap.set(u.id, info);
-          adminMap.set(u.username, info);
-        }
-
-        // 3. Build database where clause to push filters to PostgreSQL
-        const bookingWhere: any = {
-          plot: {
-            status: { in: [PlotStatus.booked, PlotStatus.allotted] },
-          },
-          customer: {
-            id: { not: '' },
-          },
-        };
-
-        if (assignedBlocks !== null) {
-          bookingWhere.plot.blockId = { in: assignedBlocks };
-        }
-
-        if (filters.blockId && filters.blockId !== 'all') {
-          bookingWhere.plot.blockId = filters.blockId;
-        }
-
-        if (filters.category && filters.category !== 'all') {
-          bookingWhere.plot.category = filters.category;
-        }
-
-        if (filters.paymentType && filters.paymentType !== 'all') {
-          bookingWhere.paymentType = filters.paymentType;
-        }
-
-        if (filters.adminId && filters.adminId !== 'all') {
-          const targetAdmin = adminMap.get(filters.adminId);
-          const targetIds = new Set<string>([filters.adminId]);
-          if (targetAdmin) {
-            targetIds.add(targetAdmin.id);
-            targetIds.add(targetAdmin.username);
-          }
-          bookingWhere.createdByAdminId = { in: Array.from(targetIds) };
-        }
-
-        if (filters.search && filters.search.trim()) {
-          const s = filters.search.trim();
-          bookingWhere.OR = [
-            { plot: { plotNumber: { contains: s, mode: 'insensitive' } } },
-            { customer: { fullName: { contains: s, mode: 'insensitive' } } },
-            { customer: { membershipNo: { contains: s, mode: 'insensitive' } } },
-          ];
-        }
-
+        // ── Date boundaries (for "today" KPI and date filters) ──
         const now = new Date();
         const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
         const startOfTomorrow = new Date(startOfToday);
         startOfTomorrow.setDate(startOfTomorrow.getDate() + 1);
 
+        // ── Build WHERE conditions ──
+        const conditions: Prisma.Sql[] = [];
+        conditions.push(Prisma.sql`b."status" = 'active'`);
+        conditions.push(Prisma.sql`p."status" IN ('booked', 'allotted')`);
+
+        // Sub-admin block scoping
+        if (assignedBlocks !== null) {
+          if (assignedBlocks.length === 0) {
+            return this.emptyResult();
+          }
+          conditions.push(Prisma.sql`p."blockId" IN (${Prisma.join(assignedBlocks)})`);
+        }
+
+        // Block filter
+        if (filters.blockId && filters.blockId !== 'all') {
+          conditions.push(Prisma.sql`p."blockId" = ${filters.blockId}`);
+        }
+
+        // Category filter
+        if (filters.category && filters.category !== 'all') {
+          conditions.push(Prisma.sql`p."category"::text = ${filters.category}`);
+        }
+
+        // Payment type filter
+        if (filters.paymentType && filters.paymentType !== 'all') {
+          conditions.push(Prisma.sql`b."paymentType"::text = ${filters.paymentType}`);
+        }
+
+        // Admin filter — resolve the single admin before building SQL
+        if (filters.adminId && filters.adminId !== 'all') {
+          const targetAdmin = await tx.adminUser.findFirst({
+            where: { OR: [{ id: filters.adminId }, { username: filters.adminId }] },
+            select: { id: true, username: true },
+          });
+          if (targetAdmin) {
+            const adminIdentifiers = Array.from(new Set([
+              filters.adminId,
+              targetAdmin.id,
+              targetAdmin.username,
+            ]));
+            conditions.push(Prisma.sql`b."createdByAdminId" IN (${Prisma.join(adminIdentifiers)})`);
+          } else {
+            // Admin not found — no results can match
+            conditions.push(Prisma.sql`b."createdByAdminId" = ${filters.adminId}`);
+          }
+        }
+
+        // Search filter
+        if (filters.search && filters.search.trim()) {
+          const s = `%${filters.search.trim()}%`;
+          conditions.push(Prisma.sql`(
+            p."plotNumber" ILIKE ${s}
+            OR c."fullName" ILIKE ${s}
+            OR c."membershipNo" ILIKE ${s}
+          )`);
+        }
+
+        // Date preset filter
         if (filters.datePreset && filters.datePreset !== 'all') {
           if (filters.datePreset === 'today') {
-            bookingWhere.bookingDate = { gte: startOfToday, lt: startOfTomorrow };
+            conditions.push(Prisma.sql`b."bookingDate" >= ${startOfToday} AND b."bookingDate" < ${startOfTomorrow}`);
           } else if (filters.datePreset === 'yesterday') {
             const startOfYesterday = new Date(startOfToday);
             startOfYesterday.setDate(startOfYesterday.getDate() - 1);
-            bookingWhere.bookingDate = { gte: startOfYesterday, lt: startOfToday };
+            conditions.push(Prisma.sql`b."bookingDate" >= ${startOfYesterday} AND b."bookingDate" < ${startOfToday}`);
           } else if (filters.datePreset === 'last_7_days') {
             const last7 = new Date(startOfToday);
             last7.setDate(last7.getDate() - 7);
-            bookingWhere.bookingDate = { gte: last7 };
+            conditions.push(Prisma.sql`b."bookingDate" >= ${last7}`);
           } else if (filters.datePreset === 'last_30_days') {
             const last30 = new Date(startOfToday);
             last30.setDate(last30.getDate() - 30);
-            bookingWhere.bookingDate = { gte: last30 };
+            conditions.push(Prisma.sql`b."bookingDate" >= ${last30}`);
           } else if (filters.datePreset === 'this_month') {
             const thisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-            bookingWhere.bookingDate = { gte: thisMonth };
+            conditions.push(Prisma.sql`b."bookingDate" >= ${thisMonth}`);
           }
         } else if (filters.dateFrom || filters.dateTo) {
-          bookingWhere.bookingDate = bookingWhere.bookingDate || {};
           if (filters.dateFrom) {
-            bookingWhere.bookingDate.gte = new Date(filters.dateFrom);
+            conditions.push(Prisma.sql`b."bookingDate" >= ${new Date(filters.dateFrom)}`);
           }
           if (filters.dateTo) {
             const to = new Date(filters.dateTo);
             to.setDate(to.getDate() + 1);
-            bookingWhere.bookingDate.lt = to;
+            conditions.push(Prisma.sql`b."bookingDate" < ${to}`);
           }
         }
 
-        const rawBookings = await tx.booking.findMany({
-          where: bookingWhere,
-          select: {
-            id: true,
-            bookingDate: true,
-            plotId: true,
-            paymentType: true,
-            installmentPlan: true,
-            createdByAdminId: true,
-            plot: {
-              select: {
-                id: true,
-                plotNumber: true,
-                blockId: true,
-                category: true,
-                size: true,
-                price: true,
-                block: {
-                  select: {
-                    name: true,
-                  },
-                },
-              },
-            },
-            customer: {
-              select: {
-                id: true,
-                fullName: true,
-                membershipNo: true,
-                registrationStatus: true,
-              },
-            },
-          },
-          orderBy: {
-            bookingDate: 'desc',
-          },
-        });
+        const whereClause = Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`;
 
-        // 4. One row per plot — deduplicate by plotId taking the latest booking
-        const seenPlots = new Set<string>();
-        const uniquePlotBookings: typeof rawBookings = [];
+        // ── Common CTE: latest active booking per plot ──
+        const cteSql = Prisma.sql`
+          WITH ranked_bookings AS (
+            SELECT
+              b."id",
+              b."bookingDate",
+              b."plotId",
+              b."paymentType",
+              b."installmentPlan",
+              b."createdByAdminId",
+              b."customerId",
+              p."plotNumber",
+              p."blockId",
+              p."category",
+              p."size",
+              p."price",
+              bl."name" AS "blockName",
+              c."id" AS "cid",
+              c."fullName" AS "customerName",
+              c."membershipNo",
+              c."registrationStatus",
+              COALESCE(
+                NULLIF((b."installmentPlan"->>'totalPayment')::numeric, 0),
+                p."price"
+              ) AS sale_price,
+              ROW_NUMBER() OVER (PARTITION BY b."plotId" ORDER BY b."bookingDate" DESC) AS rn
+            FROM "Booking" b
+            JOIN "Plot" p ON p."id" = b."plotId"
+            JOIN "Block" bl ON bl."id" = p."blockId"
+            JOIN "Customer" c ON c."id" = b."customerId"
+            ${whereClause}
+          ),
+          latest_sales AS (
+            SELECT * FROM ranked_bookings WHERE rn = 1
+          )
+        `;
 
-        for (const b of rawBookings) {
-          if (b.plot && b.customer && !seenPlots.has(b.plotId)) {
-            seenPlots.add(b.plotId);
-            uniquePlotBookings.push(b);
+        // ── Step 2: KPIs from the CTE (count, revenue, today stats) ──
+        const kpiRows = await tx.$queryRaw<Array<{
+          totalPlotsSold: bigint;
+          totalRevenuePkr: number | null;
+          todayPlotsSold: bigint;
+          todayRevenuePkr: number | null;
+        }>>`
+          ${cteSql}
+          SELECT
+            COUNT(*)::bigint AS "totalPlotsSold",
+            COALESCE(SUM(sale_price), 0)::float AS "totalRevenuePkr",
+            COUNT(*) FILTER (WHERE "bookingDate" >= ${startOfToday} AND "bookingDate" < ${startOfTomorrow})::bigint AS "todayPlotsSold",
+            COALESCE(SUM(sale_price) FILTER (WHERE "bookingDate" >= ${startOfToday} AND "bookingDate" < ${startOfTomorrow}), 0)::float AS "todayRevenuePkr"
+          FROM latest_sales
+        `;
+
+        const kpiRow = kpiRows[0];
+        const totalPlotsSold = Number(kpiRow?.totalPlotsSold ?? 0);
+        const totalRevenuePkr = Number(kpiRow?.totalRevenuePkr ?? 0);
+        const todayPlotsSold = Number(kpiRow?.todayPlotsSold ?? 0);
+        const todayRevenuePkr = Number(kpiRow?.todayRevenuePkr ?? 0);
+
+        if (totalPlotsSold === 0) {
+          return this.emptyResult();
+        }
+
+        // ── Step 6: Top closer + category breakdown (aggregate over ALL filtered rows) ──
+        const [topCloserRows, categoryRows] = await Promise.all([
+          tx.$queryRaw<Array<{
+            createdByAdminId: string;
+            cnt: bigint;
+            rev: number | null;
+          }>>`
+            ${cteSql}
+            SELECT "createdByAdminId", COUNT(*)::bigint AS cnt, COALESCE(SUM(sale_price), 0)::float AS rev
+            FROM latest_sales
+            GROUP BY "createdByAdminId"
+            ORDER BY cnt DESC, rev DESC
+            LIMIT 1
+          `,
+          tx.$queryRaw<Array<{
+            category: string;
+            cnt: bigint;
+            rev: number | null;
+          }>>`
+            ${cteSql}
+            SELECT "category"::text, COUNT(*)::bigint AS cnt, COALESCE(SUM(sale_price), 0)::float AS rev
+            FROM latest_sales
+            GROUP BY "category"
+          `,
+        ]);
+
+        // ── Step 3: Paginated rows from the CTE ──
+        const rows = await tx.$queryRaw<Array<{
+          id: string;
+          bookingDate: Date;
+          plotId: string;
+          paymentType: string;
+          installmentPlan: any;
+          createdByAdminId: string;
+          plotNumber: string;
+          blockId: string;
+          blockName: string;
+          category: string;
+          size: string;
+          price: number;
+          cid: string;
+          customerName: string;
+          membershipNo: string | null;
+          registrationStatus: string;
+          sale_price: number;
+        }>>`
+          ${cteSql}
+          SELECT
+            "id", "bookingDate", "plotId", "paymentType", "installmentPlan",
+            "createdByAdminId", "plotNumber", "blockId", "blockName",
+            "category", "size", "price"::float, "cid", "customerName",
+            "membershipNo", "registrationStatus", sale_price::float
+          FROM latest_sales
+          ORDER BY "bookingDate" DESC
+          LIMIT ${pageSize} OFFSET ${offset}
+        `;
+
+        // ── Step 4: Load admin names for the current page only ──
+        const uniqueAdminIds = [...new Set(rows.map(r => r.createdByAdminId).filter(Boolean))];
+        const adminMap = new Map<string, { id: string; username: string; fullName: string; role: 'super_admin' | 'sub_admin' }>();
+
+        if (uniqueAdminIds.length > 0) {
+          const adminUsers = await tx.adminUser.findMany({
+            where: { OR: [{ id: { in: uniqueAdminIds } }, { username: { in: uniqueAdminIds } }] },
+            select: { id: true, username: true, fullName: true, role: true },
+          });
+          for (const u of adminUsers) {
+            const role: 'super_admin' | 'sub_admin' = u.role === 'super_admin' ? 'super_admin' : 'sub_admin';
+            const info = { id: u.id, username: u.username, fullName: u.fullName, role };
+            adminMap.set(u.id, info);
+            adminMap.set(u.username, info);
           }
         }
 
-        // 5. Transform each booking to standard sales item
-        const allItems: SalesHistoryItem[] = uniquePlotBookings.map((b) => {
-          const bookingDate = new Date(b.bookingDate);
-          const planTotal = (b.installmentPlan as any)?.totalPayment ? Number((b.installmentPlan as any).totalPayment) : 0;
-          const price = (planTotal && !isNaN(planTotal) && planTotal > 0) ? planTotal : Number(b.plot.price || 0);
+        // ── Resolve top closer admin name ──
+        let topCloser: { id: string; name: string; count: number; revenuePkr: number } | null = null;
+        if (topCloserRows.length > 0) {
+          const tc = topCloserRows[0];
+          // Load the top closer admin if not already in adminMap
+          let tcAdmin = adminMap.get(tc.createdByAdminId);
+          if (!tcAdmin) {
+            const tcUser = await tx.adminUser.findFirst({
+              where: { OR: [{ id: tc.createdByAdminId }, { username: tc.createdByAdminId }] },
+              select: { id: true, username: true, fullName: true, role: true },
+            });
+            if (tcUser) {
+              const role: 'super_admin' | 'sub_admin' = tcUser.role === 'super_admin' ? 'super_admin' : 'sub_admin';
+              tcAdmin = { id: tcUser.id, username: tcUser.username, fullName: tcUser.fullName, role };
+            }
+          }
+          topCloser = {
+            id: tcAdmin?.id || tc.createdByAdminId,
+            name: tcAdmin?.fullName || tcAdmin?.username || tc.createdByAdminId,
+            count: Number(tc.cnt),
+            revenuePkr: Number(tc.rev ?? 0),
+          };
+        }
 
-          const officer = adminMap.get(b.createdByAdminId) || {
-            id: b.createdByAdminId,
-            username: b.createdByAdminId,
-            fullName: b.createdByAdminId,
+        // ── Build category breakdown ──
+        const salesByCategory: Record<string, { count: number; revenuePkr: number }> = {};
+        for (const catRow of categoryRows) {
+          salesByCategory[catRow.category] = {
+            count: Number(catRow.cnt),
+            revenuePkr: Number(catRow.rev ?? 0),
+          };
+        }
+
+        // ── Step 5: Transform rows to SalesHistoryItem ──
+        const items: SalesHistoryItem[] = rows.map((r) => {
+          const bookingDate = new Date(r.bookingDate);
+          const price = Number(r.sale_price || 0);
+
+          const officer = adminMap.get(r.createdByAdminId) || {
+            id: r.createdByAdminId,
+            username: r.createdByAdminId,
+            fullName: r.createdByAdminId,
             role: 'sub_admin' as const,
           };
 
-          const isRegistered = b.customer.registrationStatus === 'complete';
+          const isRegistered = r.registrationStatus === 'complete';
           const registrationStatusLabel: 'Needs registration' | 'Portal issued' = isRegistered
             ? 'Portal issued'
             : 'Needs registration';
 
           return {
-            id: b.id,
-            auditId: b.id,
+            id: r.id,
+            auditId: r.id,
             timestamp: bookingDate.toISOString(),
             dateStr: bookingDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
             timeStr: bookingDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }),
-            plotId: b.plot.id,
-            plotNumber: b.plot.plotNumber,
-            blockId: b.plot.blockId,
-            blockName: b.plot.block?.name || b.plot.blockId || '—',
-            category: b.plot.category,
-            size: b.plot.size,
+            plotId: r.plotId,
+            plotNumber: r.plotNumber,
+            blockId: r.blockId,
+            blockName: r.blockName || r.blockId || '—',
+            category: r.category as PlotCategory,
+            size: r.size,
             price,
-            customerId: b.customer.id,
-            customerName: b.customer.fullName,
-            membershipNo: b.customer.membershipNo || '—',
-            paymentType: b.paymentType === 'one_time' ? 'one_time' : 'installment',
+            customerId: r.cid,
+            customerName: r.customerName,
+            membershipNo: r.membershipNo || '—',
+            paymentType: r.paymentType === 'one_time' ? 'one_time' : 'installment',
             sellerAdminId: officer.id,
-            sellerAdminName: officer.fullName || officer.username || b.createdByAdminId,
+            sellerAdminName: officer.fullName || officer.username || r.createdByAdminId,
             sellerAdminRole: officer.role,
             registrationStatusLabel,
           };
         });
 
-        const filtered = allItems;
-
-        // 7. Calculate Counts & KPIs on the filtered live rows
-        // - Filtered Units Sold = the number of rows.
-        // - Sold Today = the rows whose booking date is today.
-        // - Total Sales Volume = the sum of the row prices.
-        // - Top Sales Closer = officer who booked the most of these rows (tie breaker: higher price sum). If empty: null.
-        const totalPlotsSold = filtered.length;
-        let totalRevenuePkr = 0;
-        let todayPlotsSold = 0;
-        let todayRevenuePkr = 0;
-
-        const officerStatsMap = new Map<string, { id: string; name: string; count: number; revenuePkr: number }>();
-        const salesByCategory: Record<string, { count: number; revenuePkr: number }> = {};
-
-        for (const row of filtered) {
-          totalRevenuePkr += row.price;
-
-          const rowDate = new Date(row.timestamp);
-          if (rowDate >= startOfToday && rowDate < startOfTomorrow) {
-            todayPlotsSold += 1;
-            todayRevenuePkr += row.price;
-          }
-
-          // Category stats
-          const cat = row.category;
-          if (!salesByCategory[cat]) {
-            salesByCategory[cat] = { count: 0, revenuePkr: 0 };
-          }
-          salesByCategory[cat].count += 1;
-          salesByCategory[cat].revenuePkr += row.price;
-
-          // Officer stats
-          const officerKey = row.sellerAdminId || row.sellerAdminName;
-          const curr = officerStatsMap.get(officerKey) || {
-            id: row.sellerAdminId,
-            name: row.sellerAdminName,
-            count: 0,
-            revenuePkr: 0,
-          };
-          curr.count += 1;
-          curr.revenuePkr += row.price;
-          officerStatsMap.set(officerKey, curr);
-        }
-
-        let topCloser: { id: string; name: string; count: number; revenuePkr: number } | null = null;
-        for (const stat of officerStatsMap.values()) {
-          if (!topCloser) {
-            topCloser = stat;
-          } else if (stat.count > topCloser.count) {
-            topCloser = stat;
-          } else if (stat.count === topCloser.count && stat.revenuePkr > topCloser.revenuePkr) {
-            topCloser = stat;
-          }
-        }
-
-        // 8. Pagination
-        // Supports larger pageSize (e.g. 10000) for full Print ledger load while keeping default 10
-        const page = Math.max(1, Number(filters.page) || 1);
-        const pageSize = Math.min(Math.max(1, Number(filters.pageSize) || 10), 10000);
-        const offset = (page - 1) * pageSize;
-        const pagedItems = filtered.slice(offset, offset + pageSize);
-
         return {
           ok: true,
-          items: pagedItems,
+          items,
           total: totalPlotsSold,
           page,
           pageSize,

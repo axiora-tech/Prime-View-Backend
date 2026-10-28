@@ -656,9 +656,12 @@ export class BookingRequestsService {
           where.status = query.status;
         }
 
-        const [total, pendingCount, requests] = await Promise.all([
+        const isPendingFilter = where.status === 'pending';
+        const pendingWhere = { requestedByAdminId: session.adminId, status: 'pending' };
+
+        const [total, maybePending, requests] = await Promise.all([
           tx.bookingRequest.count({ where }),
-          tx.bookingRequest.count({ where: { requestedByAdminId: session.adminId, status: 'pending' } }),
+          isPendingFilter ? Promise.resolve(null) : tx.bookingRequest.count({ where: pendingWhere }),
           tx.bookingRequest.findMany({
             where,
             include: {
@@ -678,6 +681,8 @@ export class BookingRequestsService {
             take: pageSize,
           }),
         ]);
+
+        const pendingCount = isPendingFilter ? total : (maybePending ?? 0);
 
         const formatted = requests.map((r) => ({
           id: r.id,
@@ -741,9 +746,12 @@ export class BookingRequestsService {
           where.status = query.status;
         }
 
-        const [total, pendingCount, requests] = await Promise.all([
+        const isPendingFilter = where.status === 'pending';
+        const pendingWhere = { status: 'pending' };
+
+        const [total, maybePending, requests] = await Promise.all([
           tx.bookingRequest.count({ where }),
-          tx.bookingRequest.count({ where: { status: 'pending' } }),
+          isPendingFilter ? Promise.resolve(null) : tx.bookingRequest.count({ where: pendingWhere }),
           tx.bookingRequest.findMany({
             where,
             include: {
@@ -777,6 +785,8 @@ export class BookingRequestsService {
             take: pageSize,
           }),
         ]);
+
+        const pendingCount = isPendingFilter ? total : (maybePending ?? 0);
 
         const formatted = requests.map((r) => ({
           id: r.id,
