@@ -84,11 +84,12 @@ BEGIN
   END IF;
 END
 $$;
-GRANT ALL ON TABLE "ManualReceipt" TO authenticated, service_role, anon;
+REVOKE ALL ON TABLE "ManualReceipt" FROM anon, authenticated, PUBLIC;
 
 -- RLS Policy for ManualReceipt
 DROP POLICY IF EXISTS manual_receipt_policy ON "ManualReceipt";
 CREATE POLICY manual_receipt_policy ON "ManualReceipt"
+  TO app_user
   FOR ALL
   USING (true)
   WITH CHECK (true);
