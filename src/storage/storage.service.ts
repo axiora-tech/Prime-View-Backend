@@ -60,7 +60,12 @@ export class StorageService {
 
   constructor(private readonly prisma: PrismaService) {
     this.supabaseUrl = process.env.SUPABASE_URL || 'https://nnuyccntmxhrkbbsnmwn.supabase.co';
-    this.supabaseProjectRef = 'nnuyccntmxhrkbbsnmwn';
+    try {
+      const parsedUrl = new URL(this.supabaseUrl);
+      this.supabaseProjectRef = parsedUrl.hostname.split('.')[0] || 'nnuyccntmxhrkbbsnmwn';
+    } catch {
+      this.supabaseProjectRef = 'nnuyccntmxhrkbbsnmwn';
+    }
     const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 
     if (this.supabaseUrl && supabaseKey) {
