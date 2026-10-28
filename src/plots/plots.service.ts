@@ -498,12 +498,39 @@ export class PlotsService {
 
     await this.getPlotWithScopeCheck(plotId, session);
 
+    // Pre-validate inputs & compute values OUTSIDE the database lock transaction
+    const phoneDigits = dto.customerPhone ? dto.customerPhone.replace(/\D/g, '') : '';
+    if (phoneDigits.length > 11) {
+      throw new BadRequestException({
+        error: 'INVALID_PHONE',
+        message: 'Customer phone number cannot be greater than 11 digits.',
+      });
+    }
+
+    const tokenFee = dto.tokenFee !== undefined ? Number(dto.tokenFee) : 5000;
+    if (isNaN(tokenFee) || tokenFee < 5000) {
+      throw new BadRequestException({
+        error: 'INVALID_TOKEN_FEE',
+        message: 'Minimum token fee is Rs 5,000.',
+      });
+    }
+
+    const customerNameClean = dto.customerName ? dto.customerName.trim() : '';
+    const customerPhoneClean = dto.customerPhone ? dto.customerPhone.trim() : '';
+    const customerCityClean = dto.customerCity?.trim() || null;
+    const customerEmailClean = dto.customerEmail?.trim() || null;
+    const noteClean = dto.note?.trim() || null;
+    const reservationId = `res-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+
     const now = new Date();
     const lockExpiryWindowMs = 10 * 60 * 1000;
     // Enforce fixed 72-hour hold duration (3 days), ignoring client duration
     const validUntil = new Date(now.getTime() + 72 * 60 * 60 * 1000);
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // Set lock timeout to 2 seconds to avoid holding or waiting on locks indefinitely
+      await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '2s'`);
+
       // 1. Concurrency Gate: Acquire row lock on plot
       const plots: any[] = await tx.$queryRaw`SELECT * FROM "Plot" WHERE id = ${plotId} FOR UPDATE`;
       const plot = plots[0];
@@ -552,22 +579,6 @@ export class PlotsService {
         throw new ConflictException({
           error: 'ALREADY_RESERVED',
           message: 'Plot already has an active reservation',
-        });
-      }
-
-      const phoneDigits = dto.customerPhone.replace(/\D/g, '');
-      if (phoneDigits.length > 11) {
-        throw new BadRequestException({
-          error: 'INVALID_PHONE',
-          message: 'Customer phone number cannot be greater than 11 digits.',
-        });
-      }
-
-      const tokenFee = dto.tokenFee !== undefined ? Number(dto.tokenFee) : 5000;
-      if (isNaN(tokenFee) || tokenFee < 5000) {
-        throw new BadRequestException({
-          error: 'INVALID_TOKEN_FEE',
-          message: 'Minimum token fee is Rs 5,000.',
         });
       }
 
@@ -621,21 +632,20 @@ export class PlotsService {
       };
 
       // 3. Create Reservation record (allows multi-reservation queue per Doc 02 §4)
-      const reservationId = `res-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
       const reservation = await tx.reservation.create({
         data: {
           id: reservationId,
           plotId: plot.id,
-          customerName: dto.customerName.trim(),
-          customerPhone: dto.customerPhone.trim(),
-          customerCity: dto.customerCity?.trim() || null,
-          customerEmail: dto.customerEmail?.trim() || null,
+          customerName: customerNameClean,
+          customerPhone: customerPhoneClean,
+          customerCity: customerCityClean,
+          customerEmail: customerEmailClean,
           tokenFee,
           validUntil,
           reservedByAdminId: session.adminId || session.username,
           reservedByAdminName: session.fullName || session.username,
           status: ReservationStatus.active,
-          resolutionNote: dto.note?.trim() || null,
+          resolutionNote: noteClean,
           customerId: dto.customerId || null,
         },
       });
