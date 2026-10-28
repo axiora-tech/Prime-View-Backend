@@ -1100,24 +1100,6 @@ export class CustomersService {
       });
     }
 
-    const customer = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.customer.findUnique({
-        where: { id },
-        include: { bookings: { include: { plot: true } } },
-      });
-    });
-
-    if (!customer) {
-      throw new NotFoundException({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer record not found.' });
-    }
-
-    if (customer.registrationStatus === 'complete' && !customer.credentialsPending && customer.membershipNo) {
-      throw new BadRequestException({
-        error: 'ALREADY_COMPLETE',
-        message: 'Customer registration is already complete.',
-      });
-    }
-
     if (dto.phone) {
       const phoneDigits = dto.phone.replace(/\D/g, '');
       if (phoneDigits.length > 11) {
@@ -1128,173 +1110,197 @@ export class CustomersService {
       }
     }
 
-    const cleanCnic = dto.cnic
-      ? dto.cnic.replace(/\D/g, '')
-      : (customer.cnic ? customer.cnic.replace(/\D/g, '') : null);
-
-    if (cleanCnic && cleanCnic.length !== 13) {
-      throw new BadRequestException({
-        error: 'INVALID_CNIC',
-        message: 'Customer CNIC must be exactly 13 digits.',
-      });
+    // Pre-hash password OUTSIDE database transaction (bcrypt is CPU intensive)
+    let preHashedPassword = '';
+    let initialPassword = '';
+    if (dto.portalPassword && dto.portalPassword.trim().length > 0) {
+      initialPassword = dto.portalPassword.trim();
+      preHashedPassword = await bcrypt.hash(initialPassword, 10);
     }
 
-    if (dto.nokCnic) {
-      const isUnchanged = Boolean(customer.nokCnic && dto.nokCnic.trim() === customer.nokCnic.trim());
-      if (!isUnchanged) {
-        const cleanNokCnic = dto.nokCnic.replace(/\D/g, '');
-        if (cleanNokCnic.length !== 13) {
-          throw new BadRequestException({
-            error: 'INVALID_CNIC',
-            message: 'Nominee CNIC must be exactly 13 digits.',
-          });
+    const now = new Date();
+    let effectivePrice = 0;
+    let targetMembershipNo = '';
+    let plot: any = null;
+    let booking: any = null;
+
+    const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // 1. Read & verify customer and booking
+      const customer = await tx.customer.findUnique({
+        where: { id },
+        include: { bookings: { include: { plot: true } } },
+      });
+
+      if (!customer) {
+        throw new NotFoundException({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer record not found.' });
+      }
+
+      if (customer.registrationStatus === 'complete' && !customer.credentialsPending && customer.membershipNo) {
+        throw new BadRequestException({
+          error: 'ALREADY_COMPLETE',
+          message: 'Customer registration is already complete.',
+        });
+      }
+
+      const cleanCnic = dto.cnic
+        ? dto.cnic.replace(/\D/g, '')
+        : (customer.cnic ? customer.cnic.replace(/\D/g, '') : null);
+
+      if (cleanCnic && cleanCnic.length !== 13) {
+        throw new BadRequestException({
+          error: 'INVALID_CNIC',
+          message: 'Customer CNIC must be exactly 13 digits.',
+        });
+      }
+
+      if (dto.nokCnic) {
+        const isUnchanged = Boolean(customer.nokCnic && dto.nokCnic.trim() === customer.nokCnic.trim());
+        if (!isUnchanged) {
+          const cleanNokCnic = dto.nokCnic.replace(/\D/g, '');
+          if (cleanNokCnic.length !== 13) {
+            throw new BadRequestException({
+              error: 'INVALID_CNIC',
+              message: 'Nominee CNIC must be exactly 13 digits.',
+            });
+          }
         }
       }
-    }
 
-    let existingMemberWithCnic: any = null;
-    if (cleanCnic) {
-      const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
-      existingMemberWithCnic = await this.prisma.withScopedSession(session, async (tx) => {
-        return tx.customer.findFirst({
+      let existingMemberWithCnic: any = null;
+      if (cleanCnic) {
+        const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
+        existingMemberWithCnic = await tx.customer.findFirst({
           where: {
             id: { not: customer.id },
             OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
           },
         });
-      });
-    }
+      }
 
-    const isMergeConfirmed = Boolean(
-      dto.confirmMerge ||
-      (dto.linkToCustomerId && existingMemberWithCnic && dto.linkToCustomerId === existingMemberWithCnic.id)
-    );
+      const isMergeConfirmed = Boolean(
+        dto.confirmMerge ||
+        (dto.linkToCustomerId && existingMemberWithCnic && dto.linkToCustomerId === existingMemberWithCnic.id)
+      );
 
-    if (existingMemberWithCnic && !isMergeConfirmed) {
-      throw new ConflictException({
-        error: 'CNIC_EXISTS_DIFFERENT_MEMBER',
-        message: `This CNIC belongs to ${existingMemberWithCnic.fullName} (${existingMemberWithCnic.membershipNo || 'No membership #'}).`,
-        existingMember: {
-          id: existingMemberWithCnic.id,
-          fullName: existingMemberWithCnic.fullName,
-          membershipNo: existingMemberWithCnic.membershipNo,
-          phone: existingMemberWithCnic.phone,
-          email: existingMemberWithCnic.email,
-          city: existingMemberWithCnic.city,
-        },
-      });
-    }
+      if (existingMemberWithCnic && !isMergeConfirmed) {
+        throw new ConflictException({
+          error: 'CNIC_EXISTS_DIFFERENT_MEMBER',
+          message: `This CNIC belongs to ${existingMemberWithCnic.fullName} (${existingMemberWithCnic.membershipNo || 'No membership #'}).`,
+          existingMember: {
+            id: existingMemberWithCnic.id,
+            fullName: existingMemberWithCnic.fullName,
+            membershipNo: existingMemberWithCnic.membershipNo,
+            phone: existingMemberWithCnic.phone,
+            email: existingMemberWithCnic.email,
+            city: existingMemberWithCnic.city,
+          },
+        });
+      }
 
-    const targetMembershipNo = isMergeConfirmed
-      ? (existingMemberWithCnic.membershipNo || dto.membershipNo.trim())
-      : dto.membershipNo.trim();
+      targetMembershipNo = isMergeConfirmed
+        ? (existingMemberWithCnic.membershipNo || dto.membershipNo.trim())
+        : dto.membershipNo.trim();
 
-    if (!isMergeConfirmed) {
-      const dupMem = await this.prisma.withScopedSession(session, async (tx) => {
-        return tx.customer.findFirst({
+      if (!isMergeConfirmed) {
+        const dupMem = await tx.customer.findFirst({
           where: {
             membershipNo: { equals: targetMembershipNo, mode: 'insensitive' },
             id: { not: customer.id },
           },
         });
-      });
 
-      if (dupMem) {
+        if (dupMem) {
+          throw new BadRequestException({
+            error: 'MEMBERSHIP_EXISTS',
+            message: `Membership Number "${targetMembershipNo}" is already assigned to ${dupMem.fullName}.`,
+          });
+        }
+      }
+
+      booking = dto.plotId
+        ? customer.bookings.find((b: any) => b.plotId === dto.plotId)
+        : dto.bookingId
+          ? customer.bookings.find((b: any) => b.id === dto.bookingId)
+          : customer.bookings[0];
+
+      if (!booking) {
         throw new BadRequestException({
-          error: 'MEMBERSHIP_EXISTS',
-          message: `Membership Number "${targetMembershipNo}" is already assigned to ${dupMem.fullName}.`,
+          error: 'BOOKING_NOT_FOUND',
+          message: 'No associated booking found for this customer.',
         });
       }
-    }
 
-    const booking = dto.plotId
-      ? customer.bookings.find((b) => b.plotId === dto.plotId)
-      : dto.bookingId
-        ? customer.bookings.find((b) => b.id === dto.bookingId)
-        : customer.bookings[0];
-
-    if (!booking) {
-      throw new BadRequestException({
-        error: 'BOOKING_NOT_FOUND',
-        message: 'No associated booking found for this customer.',
-      });
-    }
-
-    const plot = booking.plot;
-    const now = new Date();
-    let passwordHash = '';
-    let initialPassword = '';
-    if (isMergeConfirmed && existingMemberWithCnic.passwordHash) {
-      passwordHash = existingMemberWithCnic.passwordHash;
-      initialPassword = '[Existing Member Password Retained]';
-    } else {
-      if (!dto.portalPassword || dto.portalPassword.trim().length === 0) {
-        throw new BadRequestException({
-          error: 'PASSWORD_REQUIRED',
-          message: 'Portal password is required to complete member registration.',
-        });
+      plot = booking.plot;
+      let passwordHash = '';
+      if (isMergeConfirmed && existingMemberWithCnic.passwordHash) {
+        passwordHash = existingMemberWithCnic.passwordHash;
+        initialPassword = '[Existing Member Password Retained]';
+      } else {
+        if (!preHashedPassword) {
+          throw new BadRequestException({
+            error: 'PASSWORD_REQUIRED',
+            message: 'Portal password is required to complete member registration.',
+          });
+        }
+        passwordHash = preHashedPassword;
       }
-      initialPassword = dto.portalPassword.trim();
-      passwordHash = await bcrypt.hash(initialPassword, 10);
-    }
 
-    let effectivePrice = Number(plot.price);
-    const canSetPrice =
-      session.role === 'super_admin' ||
-      (((Boolean(session.permissions?.can_book) && Boolean(session.permissions?.can_reserve) && Boolean(session.permissions?.can_view_master_plan)) ||
-        (Boolean(session.permissions?.can_create_customer) && Boolean(session.permissions?.can_view_customers))) &&
-        Array.isArray(session.assignedBlocks) &&
-        session.assignedBlocks.includes(plot.blockId));
+      effectivePrice = Number(plot.price);
+      const canSetPrice =
+        session.role === 'super_admin' ||
+        (((Boolean(session.permissions?.can_book) && Boolean(session.permissions?.can_reserve) && Boolean(session.permissions?.can_view_master_plan)) ||
+          (Boolean(session.permissions?.can_create_customer) && Boolean(session.permissions?.can_view_customers))) &&
+          Array.isArray(session.assignedBlocks) &&
+          session.assignedBlocks.includes(plot.blockId));
 
-    const candidatePrice = (dto.plotPrice !== undefined && dto.plotPrice !== null)
-      ? Number(dto.plotPrice)
-      : (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null)
-        ? Number(dto.installmentPlan.totalPayment)
-        : undefined;
+      const candidatePrice = (dto.plotPrice !== undefined && dto.plotPrice !== null)
+        ? Number(dto.plotPrice)
+        : (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null)
+          ? Number(dto.installmentPlan.totalPayment)
+          : undefined;
 
-    if (candidatePrice !== undefined) {
-      const parsedPrice = Number(candidatePrice);
-      if (isNaN(parsedPrice) || parsedPrice <= 0) {
+      if (candidatePrice !== undefined) {
+        const parsedPrice = Number(candidatePrice);
+        if (isNaN(parsedPrice) || parsedPrice <= 0) {
+          throw new BadRequestException({
+            error: 'INVALID_PLOT_PRICE',
+            message: 'Total Payment (Plot Price) must be a valid positive amount greater than zero.',
+          });
+        }
+        if (!canSetPrice) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN',
+            message: 'You do not have permission to set plot price in this block.',
+          });
+        }
+        effectivePrice = parsedPrice;
+      }
+
+      if (effectivePrice <= 0 || effectivePrice % 10 !== 0 || !Number.isInteger(effectivePrice)) {
         throw new BadRequestException({
           error: 'INVALID_PLOT_PRICE',
-          message: 'Total Payment (Plot Price) must be a valid positive amount greater than zero.',
+          message: 'Plot price must end in 0 (e.g. 2,500,000) and contain no decimals. Prices ending in 1 to 9 are not allowed.',
         });
       }
-      if (!canSetPrice) {
-        throw new ForbiddenException({
-          error: 'FORBIDDEN',
-          message: 'You do not have permission to set plot price in this block.',
+
+      // If plot money is already paid, do not change the price
+      const hasPaidPlotMoney = await tx.paymentRecord.findFirst({
+        where: {
+          bookingId: booking.id,
+          paidAmount: { gt: 0 },
+          feeType: { in: [FeeType.plot_installment, FeeType.plot_downpayment, FeeType.plot_one_time, FeeType.plot_biannual, FeeType.plot_possession] },
+        },
+      });
+      if (hasPaidPlotMoney && effectivePrice !== Number(plot.price)) {
+        throw new BadRequestException({
+          error: 'CANNOT_MODIFY_PRICE_WITH_PAID_RECORDS',
+          message: 'Cannot change price because plot money has already been paid.',
         });
       }
-      effectivePrice = parsedPrice;
-    }
 
-    if (effectivePrice <= 0 || effectivePrice % 10 !== 0 || !Number.isInteger(effectivePrice)) {
-      throw new BadRequestException({
-        error: 'INVALID_PLOT_PRICE',
-        message: 'Plot price must end in 0 (e.g. 2,500,000) and contain no decimals. Prices ending in 1 to 9 are not allowed.',
-      });
-    }
+      const pType = dto.paymentType === 'one_time' ? PaymentType.one_time : PaymentType.installment;
+      const bookingDate = booking.bookingDate || now;
 
-    // If plot money is already paid, do not change the price
-    const hasPaidPlotMoney = await this.prisma.paymentRecord.findFirst({
-      where: {
-        bookingId: booking.id,
-        paidAmount: { gt: 0 },
-        feeType: { in: [FeeType.plot_installment, FeeType.plot_downpayment, FeeType.plot_one_time, FeeType.plot_biannual, FeeType.plot_possession] },
-      },
-    });
-    if (hasPaidPlotMoney && effectivePrice !== Number(plot.price)) {
-      throw new BadRequestException({
-        error: 'CANNOT_MODIFY_PRICE_WITH_PAID_RECORDS',
-        message: 'Cannot change price because plot money has already been paid.',
-      });
-    }
-
-    const pType = dto.paymentType === 'one_time' ? PaymentType.one_time : PaymentType.installment;
-    const bookingDate = booking.bookingDate || now;
-
-    const result = await this.prisma.withScopedSession(session, async (tx) => {
       // 0. Save that number onto the plot in the same save, before the schedule is built
       const priceTypedOnThisSave = dto.plotPrice !== undefined && dto.plotPrice !== null && Number(dto.plotPrice) > 0;
       const isPriceChanged = effectivePrice !== Number(plot.price);
