@@ -101,7 +101,7 @@ export class StorageService {
       if (!process.env.SUPABASE_S3_REGION && process.env.NODE_ENV === 'production') {
         throw new Error('[FATAL] Missing required SUPABASE_S3_REGION environment variable in production when S3 keys are set.');
       }
-      const s3Region = process.env.SUPABASE_S3_REGION || '';
+      const s3Region = process.env.SUPABASE_S3_REGION || 'ap-northeast-1';
       this.s3Client = new S3Client({
         region: s3Region,
         endpoint: `https://${this.supabaseProjectRef}.storage.supabase.co/storage/v1/s3`,
