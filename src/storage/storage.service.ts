@@ -98,7 +98,10 @@ export class StorageService {
       this.logger.log('Cloudflare R2 client initialized successfully.');
     } else if (r2AccessKey && r2SecretKey) {
       // Direct Supabase S3-compatible storage endpoint
-      const s3Region = process.env.SUPABASE_S3_REGION || 'ap-northeast-1';
+      if (!process.env.SUPABASE_S3_REGION && process.env.NODE_ENV === 'production') {
+        throw new Error('[FATAL] Missing required SUPABASE_S3_REGION environment variable in production when S3 keys are set.');
+      }
+      const s3Region = process.env.SUPABASE_S3_REGION || '';
       this.s3Client = new S3Client({
         region: s3Region,
         endpoint: `https://${this.supabaseProjectRef}.storage.supabase.co/storage/v1/s3`,
