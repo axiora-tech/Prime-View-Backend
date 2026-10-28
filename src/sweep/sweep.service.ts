@@ -23,7 +23,7 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
   private totalPlotLocksCleared = 0;
   private totalContentLocksCleared = 0;
   private totalReservationsExpired = 0;
-  private readonly intervalMs = 5000;
+  private readonly intervalMs = Number(process.env.SWEEP_INTERVAL_MS) || 30000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -39,7 +39,7 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
       this.logger.error('Startup sweep failed');
     }
 
-    // 2. Schedule autonomous ticker every 5 seconds
+    // 2. Schedule autonomous ticker every 30 seconds (configurable via SWEEP_INTERVAL_MS)
     this.timer = setInterval(async () => {
       try {
         await this.runSweep();
@@ -82,6 +82,15 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
 
     try {
       await this.prisma.withScopedSession(SYSTEM_SWEEP_SESSION, async (tx) => {
+        // Pooler-safe advisory transaction lock: prevents concurrent sweeps across multiple backend replicas
+        const lockRows = await tx.$queryRaw<Array<{ acquired: boolean }>>`
+          SELECT pg_try_advisory_xact_lock(882910) AS acquired
+        `;
+        if (!lockRows || !lockRows[0]?.acquired) {
+          this.logger.debug('[SWEEP] Another backend instance is currently executing sweep (advisory xact lock busy). Skipping.');
+          return;
+        }
+
         // ── 1. Expire Plot Locks (> 10 minutes) ──
         const expiredPlots = await tx.plot.findMany({
           where: {

@@ -22,7 +22,10 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(JobsService.name);
   private workerTimer: NodeJS.Timeout | null = null;
   private isProcessing = false;
-  private readonly intervalMs = 5000;
+  private isDestroyed = false;
+  private readonly minIntervalMs = 5000;
+  private readonly maxIntervalMs = 30000;
+  private currentDelayMs = 5000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -54,18 +57,31 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(`Could not ensure background_jobs table: ${err.message}`);
     }
 
-    // Start in-process background worker ticker
-    this.workerTimer = setInterval(() => {
-      this.processNextJob().catch((err) => {
-        this.logger.error('Background job worker cycle failed');
-      });
-    }, this.intervalMs);
-    this.logger.log(`In-process Postgres job worker started (interval: ${this.intervalMs}ms)`);
+    // Start in-process background worker with adaptive backoff
+    this.scheduleNext(this.minIntervalMs);
+    this.logger.log(`In-process Postgres job worker started (adaptive backoff: ${this.minIntervalMs}ms - ${this.maxIntervalMs}ms)`);
+  }
+
+  private scheduleNext(delayMs: number) {
+    if (this.isDestroyed) return;
+    if (this.workerTimer) {
+      clearTimeout(this.workerTimer);
+    }
+    this.workerTimer = setTimeout(() => {
+      this.processNextJob()
+        .catch((err) => {
+          this.logger.error(`Background job worker cycle failed: ${err.message}`);
+        })
+        .finally(() => {
+          this.scheduleNext(this.currentDelayMs);
+        });
+    }, delayMs);
   }
 
   onModuleDestroy() {
+    this.isDestroyed = true;
     if (this.workerTimer) {
-      clearInterval(this.workerTimer);
+      clearTimeout(this.workerTimer);
       this.workerTimer = null;
       this.logger.log('Background job worker stopped.');
     }
@@ -130,8 +146,13 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       `);
 
       if (!lockedJobs || lockedJobs.length === 0) {
-        return; // No pending jobs
+        // Empty queue: increment delay up to maxIntervalMs
+        this.currentDelayMs = Math.min(this.maxIntervalMs, this.currentDelayMs + 5000);
+        return;
       }
+
+      // Job found: reset delay to minimum to process queue quickly
+      this.currentDelayMs = this.minIntervalMs;
 
       const job = lockedJobs[0];
       this.logger.log(`[Queue] Worker executing job ${job.id} (${job.job_type})`);
