@@ -1,0 +1,44 @@
+[
+  {
+    "id": "abbott",
+    "name": "Abbott Block",
+    "description": "Premier residential enclave featuring luxury 1 Kanal & 2 Kanal executive plots.",
+    "totalPlots": 474
+  },
+  {
+    "id": "royal",
+    "name": "Royal Block",
+    "description": "High-elevation valley view plots with scenic mountain backdrop.",
+    "totalPlots": 299
+  },
+  {
+    "id": "overseas",
+    "name": "Overseas Block",
+    "description": "Dedicated expatriate standard zone with underground cabling and fiber optics.",
+    "totalPlots": 297
+  },
+  {
+    "id": "commercial",
+    "name": "Commercial Block",
+    "description": "Main boulevard commercial hub for corporate offices, retail and food boulevards.",
+    "totalPlots": 108
+  },
+  {
+    "id": "npf-phase-1",
+    "name": "NPF Phase 1",
+    "description": "Established co-operative division with rapid construction activity.",
+    "totalPlots": 254
+  },
+  {
+    "id": "elite",
+    "name": "Elite Block",
+    "description": "Exclusive sector designed for serenity and privacy.",
+    "totalPlots": 256
+  },
+  {
+    "id": "npf-phase-2",
+    "name": "NPF Phase 2",
+    "description": "National Police Foundation Phase 2",
+    "totalPlots": 0
+  }
+]

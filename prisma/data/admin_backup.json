@@ -1,0 +1,24 @@
+[
+  {
+    "id": "admin-1",
+    "username": "admin",
+    "email": "admin@primeview.pk",
+    "fullName": "Super Administrator",
+    "passwordHash": "$2b$10$4q.b778HnAroiofuLPJibetA6jDDAhs/3u739o9aF3yz2a9d2Wzxa",
+    "role": "super_admin",
+    "status": "active",
+    "permissions": {
+      "can_book": true,
+      "can_reserve": true,
+      "can_edit_content": true,
+      "can_view_customers": true,
+      "can_create_customer": true,
+      "can_verify_receipts": true,
+      "can_issue_manual_receipts": true
+    },
+    "failedLoginAttempts": 0,
+    "lockedUntil": null,
+    "createdDate": "2026-01-01T00:00:00.000Z",
+    "lastLogin": null
+  }
+]

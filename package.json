@@ -8,13 +8,14 @@
     "start": "node dist/main.js",
     "start:dev": "nest start --watch",
     "start:prod": "node dist/main.js",
+    "seed:prod": "ts-node prisma/seed-production.ts",
     "test": "ts-node --transpile-only test/rate-limiter.test.ts"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "prisma": {
-    "seed": "ts-node prisma/seed.ts"
+    "seed": "ts-node prisma/seed-production.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1131.0",
