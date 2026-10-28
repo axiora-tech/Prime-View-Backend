@@ -52,7 +52,17 @@ export class PlotsService {
         where: whereClause,
         take: search ? 20 : undefined,
         include: {
-          reservations: true,
+          reservations: {
+            select: {
+              id: true,
+              plotId: true,
+              customerId: true,
+              status: true,
+              validUntil: true,
+              tokenFee: true,
+              createdAt: true,
+            },
+          },
           bookings: {
             select: {
               id: true,
