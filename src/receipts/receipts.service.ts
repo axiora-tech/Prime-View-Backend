@@ -310,18 +310,6 @@ export class ReceiptsService {
       });
     }
 
-
-    const customer = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.customer.findUnique({ where: { id: customerId } });
-    });
-
-    if (!customer) {
-      throw new NotFoundException({
-        error: 'CUSTOMER_NOT_FOUND',
-        message: 'Customer account not found.',
-      });
-    }
-
     const bank = (dto.depositoryBank || dto.bankName || '').trim();
     if (!bank) {
       throw new BadRequestException({
@@ -330,14 +318,35 @@ export class ReceiptsService {
       });
     }
 
-    // Post-Upload Verification Step (Method B - Doc 10 §6)
+    // Post-Upload Verification Step (Method B - Doc 10 §6) - outside DB transaction
     if (dto.receiptFileUrl) {
       await this.validateReceiptImageUpload(dto.receiptFileUrl, dto.receiptFileName);
     }
 
-    // Verify plot ownership
-    const booking = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.booking.findFirst({
+    const receiptId = `rcpt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+    const now = new Date();
+    const paymentDateParsed = new Date(dto.paymentDate);
+    const dueStatuses = ['pending', 'overdue', 'partially_paid'];
+    const installmentFeeTypes = ['plot_downpayment', 'plot_installment', 'plot_biannual', 'plot_possession'];
+    let paymentKind = dto.paymentKind || 'regular';
+
+    // ── Single Scoped Transaction for entire submission ─────────────────
+    let customer: any = null;
+    let booking: any = null;
+    let targetPaymentRecord: any = null;
+
+    const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // 1. Read & verify customer
+      customer = await tx.customer.findUnique({ where: { id: customerId } });
+      if (!customer) {
+        throw new NotFoundException({
+          error: 'CUSTOMER_NOT_FOUND',
+          message: 'Customer account not found.',
+        });
+      }
+
+      // 2. Read & verify booking with plot & payments
+      booking = await tx.booking.findFirst({
         where: {
           customerId: customer.id,
           plotId: dto.plotId,
@@ -348,236 +357,223 @@ export class ReceiptsService {
           payments: true,
         },
       });
-    });
 
-    if (!booking) {
-      throw new ForbiddenException({
-        error: 'UNAUTHORIZED_PLOT',
-        message: 'You do not own this property.',
-      });
-    }
+      if (!booking) {
+        throw new ForbiddenException({
+          error: 'UNAUTHORIZED_PLOT',
+          message: 'You do not own this property.',
+        });
+      }
 
-    // Identify target payment record, next unpaid bill & plot balance
-    let targetPaymentRecord: any = null;
-    let unpaidOnNextBill = 0;
-    let totalStillOwedOnPlot = 0;
+      // 3. Identify target payment record, next unpaid bill & plot balance
+      let unpaidOnNextBill = 0;
+      let totalStillOwedOnPlot = 0;
+      let replacedReceipt: any = null;
 
-    const dueStatuses = ['pending', 'overdue', 'partially_paid'];
-    const installmentFeeTypes = ['plot_downpayment', 'plot_installment', 'plot_biannual', 'plot_possession'];
-
-    let replacedReceipt: any = null;
-    if (dto.replacesReceiptId) {
-      replacedReceipt = await this.prisma.withScopedSession(session, async (tx) => {
-        return tx.receiptSubmission.findUnique({
+      if (dto.replacesReceiptId) {
+        replacedReceipt = await tx.receiptSubmission.findUnique({
           where: { id: dto.replacesReceiptId },
         });
-      });
-      if (!replacedReceipt || replacedReceipt.customerId !== customer.id || replacedReceipt.bookingId !== booking.id) {
-        throw new BadRequestException({
-          error: 'INVALID_REPLACED_RECEIPT',
-          message: 'The receipt to be replaced was not found on this member booking.',
-        });
-      }
-      if (replacedReceipt.status !== 'rejected' && replacedReceipt.status !== 'cancelled') {
-        throw new BadRequestException({
-          error: 'RECEIPT_NOT_DECLINED',
-          message: 'Only a declined or cancelled receipt can be re-uploaded.',
-        });
-      }
-      const existingReplacements = await this.prisma.withScopedSession(session, async (tx) => {
-        return tx.receiptSubmission.findMany({
+        if (!replacedReceipt || replacedReceipt.customerId !== customer.id || replacedReceipt.bookingId !== booking.id) {
+          throw new BadRequestException({
+            error: 'INVALID_REPLACED_RECEIPT',
+            message: 'The receipt to be replaced was not found on this member booking.',
+          });
+        }
+        if (replacedReceipt.status !== 'rejected' && replacedReceipt.status !== 'cancelled') {
+          throw new BadRequestException({
+            error: 'RECEIPT_NOT_DECLINED',
+            message: 'Only a declined or cancelled receipt can be re-uploaded.',
+          });
+        }
+        const existingReplacements = await tx.receiptSubmission.findMany({
           where: {
             replacesReceiptId: dto.replacesReceiptId,
           },
           orderBy: { uploadedAt: 'desc' },
         });
-      });
-      const activeReplacement = existingReplacements.find(
-        (r) => r.status === 'pending' || r.status === 'verified',
-      );
-      if (activeReplacement) {
-        throw new ConflictException({
-          error: 'REPLACEMENT_ALREADY_EXISTS',
-          message:
-            activeReplacement.status === 'pending'
-              ? 'A replacement receipt is already pending verification for this bill.'
-              : 'This declined receipt has already been successfully replaced and verified.',
-        });
-      }
-      const rejectedReplacement = existingReplacements.find((r) => r.status === 'rejected');
-      if (rejectedReplacement) {
-        dto.replacesReceiptId = rejectedReplacement.id;
-      }
-    }
-
-    if (replacedReceipt) {
-      if (replacedReceipt.paymentRecordId) {
-        targetPaymentRecord = booking.payments.find((p) => p.id === replacedReceipt.paymentRecordId);
-      }
-      if (!targetPaymentRecord && replacedReceipt.feeType) {
-        targetPaymentRecord = booking.payments.find(
-          (p) =>
-            p.feeType === replacedReceipt.feeType &&
-            (p.installmentNumber || 1) === (replacedReceipt.installmentNumber || 1),
+        const activeReplacement = existingReplacements.find(
+          (r) => r.status === 'pending' || r.status === 'verified',
         );
-      }
-      const billDue = targetPaymentRecord
-        ? Math.max(0, Number(targetPaymentRecord.amount) - Number(targetPaymentRecord.paidAmount || 0))
-        : Number(replacedReceipt.amount);
-
-      unpaidOnNextBill = billDue;
-
-      const remainingUnpaidBills = booking.payments
-        .filter((p) => installmentFeeTypes.includes(p.feeType) && (dueStatuses.includes(p.status) || Number(p.paidAmount || 0) < Number(p.amount)))
-        .reduce((acc, p) => acc + Math.max(0, Number(p.amount) - Number(p.paidAmount)), 0);
-
-      totalStillOwedOnPlot = Math.max(billDue, remainingUnpaidBills);
-    } else if (dto.paymentType === 'installment') {
-      const unpaidBills = booking.payments
-        .filter((p) => installmentFeeTypes.includes(p.feeType) && (dueStatuses.includes(p.status) || Number(p.paidAmount || 0) < Number(p.amount)))
-        .sort((a, b) => {
-          if (a.feeType === 'plot_downpayment' && b.feeType !== 'plot_downpayment') return -1;
-          if (b.feeType === 'plot_downpayment' && a.feeType !== 'plot_downpayment') return 1;
-          if (a.dueDate && b.dueDate) {
-            const cmp = new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
-            if (cmp !== 0) return cmp;
-          }
-          return (a.installmentNumber || 0) - (b.installmentNumber || 0);
-        });
-
-      targetPaymentRecord = unpaidBills[0];
-
-      if (!targetPaymentRecord) {
-        throw new BadRequestException({
-          error: 'NO_OUTSTANDING_INSTALLMENTS',
-          message: 'No outstanding installments found for this plot.',
-        });
+        if (activeReplacement) {
+          throw new ConflictException({
+            error: 'REPLACEMENT_ALREADY_EXISTS',
+            message:
+              activeReplacement.status === 'pending'
+                ? 'A replacement receipt is already pending verification for this bill.'
+                : 'This declined receipt has already been successfully replaced and verified.',
+          });
+        }
+        const rejectedReplacement = existingReplacements.find((r) => r.status === 'rejected');
+        if (rejectedReplacement) {
+          dto.replacesReceiptId = rejectedReplacement.id;
+        }
       }
 
-      unpaidOnNextBill = Math.max(0, Number(targetPaymentRecord.amount) - Number(targetPaymentRecord.paidAmount));
-      totalStillOwedOnPlot = unpaidBills.reduce((acc, p) => acc + Math.max(0, Number(p.amount) - Number(p.paidAmount)), 0);
+      if (replacedReceipt) {
+        if (replacedReceipt.paymentRecordId) {
+          targetPaymentRecord = booking.payments.find((p: any) => p.id === replacedReceipt.paymentRecordId);
+        }
+        if (!targetPaymentRecord && replacedReceipt.feeType) {
+          targetPaymentRecord = booking.payments.find(
+            (p: any) =>
+              p.feeType === replacedReceipt.feeType &&
+              (p.installmentNumber || 1) === (replacedReceipt.installmentNumber || 1),
+          );
+        }
+        const billDue = targetPaymentRecord
+          ? Math.max(0, Number(targetPaymentRecord.amount) - Number(targetPaymentRecord.paidAmount || 0))
+          : Number(replacedReceipt.amount);
 
-    } else if (dto.paymentType === 'one_time') {
-      targetPaymentRecord = booking.payments.find(
-        (p) => p.feeType === 'plot_one_time',
-      );
+        unpaidOnNextBill = billDue;
 
-      const plotPrice = Number(booking.plot?.price || targetPaymentRecord?.amount || 0);
-      const paidOnPlot = Number(targetPaymentRecord?.paidAmount || 0);
-      const unpaidOnPlot = Math.max(0, plotPrice - paidOnPlot);
+        const remainingUnpaidBills = booking.payments
+          .filter((p: any) => installmentFeeTypes.includes(p.feeType) && (dueStatuses.includes(p.status) || Number(p.paidAmount || 0) < Number(p.amount)))
+          .reduce((acc: number, p: any) => acc + Math.max(0, Number(p.amount) - Number(p.paidAmount)), 0);
 
-      totalStillOwedOnPlot = unpaidOnPlot > 0 ? unpaidOnPlot : plotPrice;
+        totalStillOwedOnPlot = Math.max(billDue, remainingUnpaidBills);
+      } else if (dto.paymentType === 'installment') {
+        const unpaidBills = booking.payments
+          .filter((p: any) => installmentFeeTypes.includes(p.feeType) && (dueStatuses.includes(p.status) || Number(p.paidAmount || 0) < Number(p.amount)))
+          .sort((a: any, b: any) => {
+            if (a.feeType === 'plot_downpayment' && b.feeType !== 'plot_downpayment') return -1;
+            if (b.feeType === 'plot_downpayment' && a.feeType !== 'plot_downpayment') return 1;
+            if (a.dueDate && b.dueDate) {
+              const cmp = new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
+              if (cmp !== 0) return cmp;
+            }
+            return (a.installmentNumber || 0) - (b.installmentNumber || 0);
+          });
 
-      if (targetPaymentRecord) {
-        // Allow exactly ONE record receipt for an already-settled one-time payment
-        const existingRecordReceipt = await this.prisma.withScopedSession(session, async (tx) => {
-          return tx.receiptSubmission.findFirst({
+        targetPaymentRecord = unpaidBills[0];
+
+        if (!targetPaymentRecord) {
+          throw new BadRequestException({
+            error: 'NO_OUTSTANDING_INSTALLMENTS',
+            message: 'No outstanding installments found for this plot.',
+          });
+        }
+
+        unpaidOnNextBill = Math.max(0, Number(targetPaymentRecord.amount) - Number(targetPaymentRecord.paidAmount));
+        totalStillOwedOnPlot = unpaidBills.reduce((acc: number, p: any) => acc + Math.max(0, Number(p.amount) - Number(p.paidAmount)), 0);
+
+      } else if (dto.paymentType === 'one_time') {
+        targetPaymentRecord = booking.payments.find(
+          (p: any) => p.feeType === 'plot_one_time',
+        );
+
+        const plotPrice = Number(booking.plot?.price || targetPaymentRecord?.amount || 0);
+        const paidOnPlot = Number(targetPaymentRecord?.paidAmount || 0);
+        const unpaidOnPlot = Math.max(0, plotPrice - paidOnPlot);
+
+        totalStillOwedOnPlot = unpaidOnPlot > 0 ? unpaidOnPlot : plotPrice;
+
+        if (targetPaymentRecord) {
+          // Allow exactly ONE record receipt for an already-settled one-time payment
+          const existingRecordReceipt = await tx.receiptSubmission.findFirst({
             where: {
               bookingId: booking.id,
               paymentRecordId: targetPaymentRecord.id,
             },
           });
-        });
 
-        if (existingRecordReceipt) {
-          throw new ConflictException({
-            error: 'ALREADY_RECORDED',
-            message: 'A record receipt has already been submitted for this payment.',
-          });
-        }
-      }
-    }
-
-    // Strict validation for payment kind and deposited amounts
-    let previewData: any = null;
-    let paymentKind = dto.paymentKind || 'regular';
-
-    if (dto.paymentType === 'one_time' || booking.paymentType === 'one_time') {
-      if (paymentKind === 'balloon') {
-        throw new BadRequestException({
-          error: 'BALLOON_NOT_ALLOWED',
-          message: 'Balloon payments are not permitted on full-payment plots.',
-        });
-      }
-      if (Math.abs(Number(dto.amount) - totalStillOwedOnPlot) > 0.01) {
-        throw new BadRequestException({
-          error: 'INVALID_AMOUNT',
-          message: `Deposited amount must be the full amount still unpaid on this plot (PKR ${Math.round(totalStillOwedOnPlot).toLocaleString()}).`,
-        });
-      }
-    } else if (dto.paymentType === 'installment') {
-      if (paymentKind === 'regular') {
-        if (Math.abs(Number(dto.amount) - unpaidOnNextBill) > 0.01) {
-          if (Number(dto.amount) > unpaidOnNextBill) {
-            const billName = targetPaymentRecord
-              ? (targetPaymentRecord.feeType === 'plot_downpayment'
-                  ? 'Down Payment'
-                  : targetPaymentRecord.feeType === 'plot_possession'
-                  ? 'Possession'
-                  : targetPaymentRecord.feeType === 'plot_biannual'
-                  ? `Bi-Annual #${targetPaymentRecord.installmentNumber || 1}`
-                  : `Monthly installment #${targetPaymentRecord.installmentNumber || 1}`)
-              : 'this bill';
-            throw new BadRequestException({
-              error: 'INVALID_REGULAR_AMOUNT',
-              message: `Regular payment for ${billName} is Rs ${Math.round(unpaidOnNextBill).toLocaleString()}. To pay more, choose Balloon / Bulk.`,
+          if (existingRecordReceipt) {
+            throw new ConflictException({
+              error: 'ALREADY_RECORDED',
+              message: 'A record receipt has already been submitted for this payment.',
             });
           }
-          throw new BadRequestException({
-            error: 'INVALID_REGULAR_AMOUNT',
-            message: `Regular payment must be exactly what is still unpaid on the next bill (PKR ${Math.round(unpaidOnNextBill).toLocaleString()}).`,
-          });
         }
-      } else if (paymentKind === 'balloon') {
-        if (Number(dto.amount) < unpaidOnNextBill) {
-          throw new BadRequestException({
-            error: 'BALLOON_TOO_LOW',
-            message: `A balloon payment cannot be smaller than the next bill (PKR ${Math.round(unpaidOnNextBill).toLocaleString()}).`,
-          });
-        }
-        if (Number(dto.amount) > totalStillOwedOnPlot) {
-          throw new BadRequestException({
-            error: 'BALLOON_EXCEEDS_BALANCE',
-            message: `A balloon payment cannot exceed the total balance owed on the plot (PKR ${Math.round(totalStillOwedOnPlot).toLocaleString()}).`,
-          });
-        }
-
-        // Calculate balloon preview
-        const pendingInst = booking.payments
-          .filter((p) => installmentFeeTypes.includes(p.feeType) && (dueStatuses.includes(p.status) || Number(p.paidAmount || 0) < Number(p.amount)))
-          .sort((a, b) => {
-            if (a.feeType === 'plot_downpayment' && b.feeType !== 'plot_downpayment') return -1;
-            if (b.feeType === 'plot_downpayment' && a.feeType !== 'plot_downpayment') return 1;
-            if (a.feeType === 'plot_possession' && b.feeType !== 'plot_possession') return 1;
-            if (b.feeType === 'plot_possession' && a.feeType !== 'plot_possession') return -1;
-            const timeA = a.dueDate ? new Date(a.dueDate).getTime() : 0;
-            const timeB = b.dueDate ? new Date(b.dueDate).getTime() : 0;
-            if (timeA !== timeB) return timeA - timeB;
-            return (a.installmentNumber || 0) - (b.installmentNumber || 0);
-          })
-          .map((p) => ({
-            id: p.id,
-            installmentNumber: p.installmentNumber,
-            dueDate: p.dueDate ? new Date(p.dueDate) : null,
-            amount: Number(p.amount),
-            paidAmount: Number(p.paidAmount),
-            status: p.status,
-          }));
-
-        const res = allocateBalloon(Number(dto.amount), pendingInst);
-        if (res.error) {
-          throw new BadRequestException({
-            error: 'BALLOON_ENGINE_ERROR',
-            message: res.error,
-          });
-        }
-        previewData = res;
       }
-    }
 
-    // Check for existing pending receipt submission
-    const pendingReceipt = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.receiptSubmission.findFirst({
+      // Strict validation for payment kind and deposited amounts
+      let previewData: any = null;
+
+      if (dto.paymentType === 'one_time' || booking.paymentType === 'one_time') {
+        if (paymentKind === 'balloon') {
+          throw new BadRequestException({
+            error: 'BALLOON_NOT_ALLOWED',
+            message: 'Balloon payments are not permitted on full-payment plots.',
+          });
+        }
+        if (Math.abs(Number(dto.amount) - totalStillOwedOnPlot) > 0.01) {
+          throw new BadRequestException({
+            error: 'INVALID_AMOUNT',
+            message: `Deposited amount must be the full amount still unpaid on this plot (PKR ${Math.round(totalStillOwedOnPlot).toLocaleString()}).`,
+          });
+        }
+      } else if (dto.paymentType === 'installment') {
+        if (paymentKind === 'regular') {
+          if (Math.abs(Number(dto.amount) - unpaidOnNextBill) > 0.01) {
+            if (Number(dto.amount) > unpaidOnNextBill) {
+              const billName = targetPaymentRecord
+                ? (targetPaymentRecord.feeType === 'plot_downpayment'
+                    ? 'Down Payment'
+                    : targetPaymentRecord.feeType === 'plot_possession'
+                    ? 'Possession'
+                    : targetPaymentRecord.feeType === 'plot_biannual'
+                    ? `Bi-Annual #${targetPaymentRecord.installmentNumber || 1}`
+                    : `Monthly installment #${targetPaymentRecord.installmentNumber || 1}`)
+                : 'this bill';
+              throw new BadRequestException({
+                error: 'INVALID_REGULAR_AMOUNT',
+                message: `Regular payment for ${billName} is Rs ${Math.round(unpaidOnNextBill).toLocaleString()}. To pay more, choose Balloon / Bulk.`,
+              });
+            }
+            throw new BadRequestException({
+              error: 'INVALID_REGULAR_AMOUNT',
+              message: `Regular payment must be exactly what is still unpaid on the next bill (PKR ${Math.round(unpaidOnNextBill).toLocaleString()}).`,
+            });
+          }
+        } else if (paymentKind === 'balloon') {
+          if (Number(dto.amount) < unpaidOnNextBill) {
+            throw new BadRequestException({
+              error: 'BALLOON_TOO_LOW',
+              message: `A balloon payment cannot be smaller than the next bill (PKR ${Math.round(unpaidOnNextBill).toLocaleString()}).`,
+            });
+          }
+          if (Number(dto.amount) > totalStillOwedOnPlot) {
+            throw new BadRequestException({
+              error: 'BALLOON_EXCEEDS_BALANCE',
+              message: `A balloon payment cannot exceed the total balance owed on the plot (PKR ${Math.round(totalStillOwedOnPlot).toLocaleString()}).`,
+            });
+          }
+
+          // Calculate balloon preview
+          const pendingInst = booking.payments
+            .filter((p: any) => installmentFeeTypes.includes(p.feeType) && (dueStatuses.includes(p.status) || Number(p.paidAmount || 0) < Number(p.amount)))
+            .sort((a: any, b: any) => {
+              if (a.feeType === 'plot_downpayment' && b.feeType !== 'plot_downpayment') return -1;
+              if (b.feeType === 'plot_downpayment' && a.feeType !== 'plot_downpayment') return 1;
+              if (a.feeType === 'plot_possession' && b.feeType !== 'plot_possession') return 1;
+              if (b.feeType === 'plot_possession' && a.feeType !== 'plot_possession') return -1;
+              const timeA = a.dueDate ? new Date(a.dueDate).getTime() : 0;
+              const timeB = b.dueDate ? new Date(b.dueDate).getTime() : 0;
+              if (timeA !== timeB) return timeA - timeB;
+              return (a.installmentNumber || 0) - (b.installmentNumber || 0);
+            })
+            .map((p: any) => ({
+              id: p.id,
+              installmentNumber: p.installmentNumber,
+              dueDate: p.dueDate ? new Date(p.dueDate) : null,
+              amount: Number(p.amount),
+              paidAmount: Number(p.paidAmount),
+              status: p.status,
+            }));
+
+          const res = allocateBalloon(Number(dto.amount), pendingInst);
+          if (res.error) {
+            throw new BadRequestException({
+              error: 'BALLOON_ENGINE_ERROR',
+              message: res.error,
+            });
+          }
+          previewData = res;
+        }
+      }
+
+      // 4. Check for existing pending receipt submission
+      const pendingReceipt = await tx.receiptSubmission.findFirst({
         where: {
           customerId: customer.id,
           bookingId: booking.id,
@@ -591,23 +587,18 @@ export class ReceiptsService {
             : {}),
         },
       });
-    });
 
-    if (pendingReceipt) {
-      throw new ConflictException({
-        error: 'RECEIPT_ALREADY_PENDING',
-        message:
-          dto.paymentType === 'installment'
-            ? 'A receipt for this plot is already pending verification.'
-            : 'A receipt for this plot purchase is already pending verification by the society desk.',
-      });
-    }
+      if (pendingReceipt) {
+        throw new ConflictException({
+          error: 'RECEIPT_ALREADY_PENDING',
+          message:
+            dto.paymentType === 'installment'
+              ? 'A receipt for this plot is already pending verification.'
+              : 'A receipt for this plot purchase is already pending verification by the society desk.',
+        });
+      }
 
-    const receiptId = `rcpt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-    const now = new Date();
-    const paymentDateParsed = new Date(dto.paymentDate);
-
-    const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // 5. Create receipt submission
       const created = await tx.receiptSubmission.create({
         data: {
           id: receiptId,
@@ -632,9 +623,9 @@ export class ReceiptsService {
       let biannualNumber = dto.installmentNumber || 1;
       if (targetPaymentRecord?.feeType === 'plot_biannual') {
         const biannualList = booking.payments
-          .filter((p) => p.feeType === 'plot_biannual')
-          .sort((a, b) => new Date(a.dueDate || 0).getTime() - new Date(b.dueDate || 0).getTime());
-        const bIdx = biannualList.findIndex((p) => p.id === targetPaymentRecord.id);
+          .filter((p: any) => p.feeType === 'plot_biannual')
+          .sort((a: any, b: any) => new Date(a.dueDate || 0).getTime() - new Date(b.dueDate || 0).getTime());
+        const bIdx = biannualList.findIndex((p: any) => p.id === targetPaymentRecord.id);
         biannualNumber = bIdx >= 0 ? bIdx + 1 : (targetPaymentRecord.installmentNumber || 1);
       }
 
@@ -648,6 +639,7 @@ export class ReceiptsService {
             : `Monthly installment #${targetPaymentRecord?.installmentNumber || dto.installmentNumber || 1}`)
         : 'Full Payment';
 
+      // 6. Audit entry inside same transaction
       await tx.auditEntry.create({
         data: {
           actorId: customer.id,
