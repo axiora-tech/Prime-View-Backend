@@ -59,12 +59,15 @@ export class StorageService {
   private readonly r2AccountId: string | undefined;
 
   constructor(private readonly prisma: PrismaService) {
-    this.supabaseUrl = process.env.SUPABASE_URL || 'https://nnuyccntmxhrkbbsnmwn.supabase.co';
+    if (!process.env.SUPABASE_URL && process.env.NODE_ENV === 'production') {
+      throw new Error('[FATAL] Missing required SUPABASE_URL environment variable in production.');
+    }
+    this.supabaseUrl = process.env.SUPABASE_URL || '';
     try {
       const parsedUrl = new URL(this.supabaseUrl);
-      this.supabaseProjectRef = parsedUrl.hostname.split('.')[0] || 'nnuyccntmxhrkbbsnmwn';
+      this.supabaseProjectRef = parsedUrl.hostname.split('.')[0] || '';
     } catch {
-      this.supabaseProjectRef = 'nnuyccntmxhrkbbsnmwn';
+      this.supabaseProjectRef = '';
     }
     const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 
@@ -95,8 +98,9 @@ export class StorageService {
       this.logger.log('Cloudflare R2 client initialized successfully.');
     } else if (r2AccessKey && r2SecretKey) {
       // Direct Supabase S3-compatible storage endpoint
+      const s3Region = process.env.SUPABASE_S3_REGION || 'ap-northeast-1';
       this.s3Client = new S3Client({
-        region: 'ap-northeast-1',
+        region: s3Region,
         endpoint: `https://${this.supabaseProjectRef}.storage.supabase.co/storage/v1/s3`,
         credentials: {
           accessKeyId: r2AccessKey,
@@ -104,7 +108,7 @@ export class StorageService {
         },
         forcePathStyle: true,
       });
-      this.logger.log('Supabase S3 storage client initialized.');
+      this.logger.log(`Supabase S3 storage client initialized (region: ${s3Region}).`);
     }
   }
 

@@ -18,7 +18,10 @@ export class RealtimeService implements OnModuleInit {
   ];
 
   constructor() {
-    const supabaseUrl = process.env.SUPABASE_URL || 'https://nnuyccntmxhrkbbsnmwn.supabase.co';
+    if (!process.env.SUPABASE_URL && process.env.NODE_ENV === 'production') {
+      throw new Error('[FATAL] Missing required SUPABASE_URL environment variable in production.');
+    }
+    const supabaseUrl = process.env.SUPABASE_URL || '';
     const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 
     if (supabaseUrl && supabaseKey) {
