@@ -1,4 +1,4 @@
-import { IsString, IsNotEmpty, IsNumber, Min } from 'class-validator';
+import { IsString, IsNotEmpty, IsNumber, Min, IsOptional, IsIn } from 'class-validator';
 
 export class PresignedUrlDto {
   @IsString()
@@ -16,4 +16,18 @@ export class PresignedUrlDto {
   @IsNumber()
   @Min(1)
   fileSizeKb: number;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(['plans', 'events'])
+  section?: 'plans' | 'events';
+
+  @IsOptional()
+  @IsString()
+  contentId?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(['cover', 'gallery'])
+  purpose?: 'cover' | 'gallery';
 }

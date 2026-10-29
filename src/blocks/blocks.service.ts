@@ -1,10 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { MemoryCacheService } from '../common/cache/memory-cache.service';
 
 @Injectable()
 export class BlocksService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private cache: MemoryCacheService,
+  ) {}
 
   async findAll(session: any) {
     const role = session.role;
@@ -14,12 +18,18 @@ export class BlocksService {
       return [];
     }
 
+    const cacheKey = `blocks:${role}:${assignedBlocks.slice().sort().join(',')}`;
+    const cached = await this.cache.get<any[]>(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
     const whereClause =
       role === 'super_admin'
         ? Prisma.sql``
         : Prisma.sql`WHERE b.id IN (${Prisma.join(assignedBlocks)})`;
 
-    return this.prisma.withScopedSession(session, async (tx) => {
+    const result = await this.prisma.withScopedSession(session, async (tx) => {
       const blocks = await tx.$queryRaw<
         Array<{
           id: string;
@@ -76,5 +86,16 @@ export class BlocksService {
         };
       });
     });
+
+    // Cache with a 30-second TTL
+    await this.cache.set(cacheKey, result, 30000);
+    return result;
+  }
+
+  /**
+   * Invalidate blocks cache when plots or blocks change
+   */
+  async invalidateCache(): Promise<void> {
+    await this.cache.invalidatePrefix('blocks:');
   }
 }

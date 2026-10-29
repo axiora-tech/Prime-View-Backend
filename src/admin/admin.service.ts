@@ -68,12 +68,6 @@ export class AdminService {
 
     let totalCount = 0;
     const logs = await this.prisma.withScopedSession(session, async (tx) => {
-      const cnt = await tx.auditEntry.count({ where });
-      totalCount = cnt;
-      if (cnt === 0) {
-        return [];
-      }
-
       const entries = await tx.auditEntry.findMany({
         where,
         skip,
@@ -89,24 +83,25 @@ export class AdminService {
           entityType: true,
           entityId: true,
           details: true,
+          oldValue: true,
+          newValue: true,
         },
       });
 
-      const entryIds = entries.map((e) => e.id);
-      let diffMap = new Map<string, boolean>();
-      if (entryIds.length > 0) {
-        const diffs = await tx.$queryRaw<Array<{ id: string; hasDiff: boolean }>>`
-          SELECT id, ("oldValue" IS NOT NULL OR "newValue" IS NOT NULL) AS "hasDiff"
-          FROM "AuditEntry"
-          WHERE id IN (${Prisma.join(entryIds)})
-        `;
-        diffMap = new Map(diffs.map((d) => [d.id, Boolean(d.hasDiff)]));
+      if (parsedPage === 1 && entries.length < take) {
+        totalCount = entries.length;
+      } else {
+        totalCount = await tx.auditEntry.count({ where });
       }
 
-      return entries.map((e) => ({
-        ...e,
-        hasDiff: diffMap.get(e.id) ?? false,
-      }));
+      return entries.map((e) => {
+        const hasDiff = e.oldValue !== null || e.newValue !== null;
+        const { oldValue, newValue, ...rest } = e;
+        return {
+          ...rest,
+          hasDiff,
+        };
+      });
     });
 
     return { ok: true, logs, totalCount, page: parsedPage, pageSize: parsedPageSize };

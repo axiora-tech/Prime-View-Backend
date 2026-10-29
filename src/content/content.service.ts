@@ -135,13 +135,15 @@ export class ContentService {
         if (metadata && typeof metadata === 'object') {
           const m = { ...(metadata as Record<string, any>) };
           if (block.id === 'plan-02-kanal') {
-            if (!m.imageUrl || m.imageUrl.includes('sample.jpg') || m.imageUrl.includes('cloudinary')) {
+            const isR2Url = m.imageUrl && (m.imageUrl.includes('r2.cloudflarestorage.com') || m.imageUrl.includes('prime-view/'));
+            if (!m.imageUrl || (!isR2Url && (m.imageUrl.includes('sample.jpg') || m.imageUrl.includes('cloudinary')))) {
               m.imageUrl = '/new assests/our plan assests/card 6.png';
             } else {
               m.imageUrl = normalizeImagePath(m.imageUrl);
             }
           } else if (block.id === 'event-pre-launch-ceremony' || block.id.includes('pre-launch')) {
-            if (!m.imageUrl || m.imageUrl.includes('sample.jpg') || m.imageUrl.includes('QAS07562')) {
+            const isR2Url = m.imageUrl && (m.imageUrl.includes('r2.cloudflarestorage.com') || m.imageUrl.includes('prime-view/'));
+            if (!m.imageUrl || (!isR2Url && (m.imageUrl.includes('sample.jpg') || m.imageUrl.includes('QAS07562')))) {
               m.imageUrl = '/new assests/Events and media/event1/QAS07033.JPG_2K_202609031135.jpeg';
             } else {
               m.imageUrl = normalizeImagePath(m.imageUrl);

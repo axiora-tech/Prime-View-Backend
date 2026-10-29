@@ -1,7 +1,8 @@
-import { Injectable, BadRequestException, Logger } from '@nestjs/common';
+import { Injectable, BadRequestException, ForbiddenException, Logger } from '@nestjs/common';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, DeleteObjectCommand, HeadObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { Readable } from 'stream';
 
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
 import { PresignedUrlDto } from './dto/presigned-url.dto';
@@ -39,13 +40,13 @@ export const BUCKET_CONFIGS: Record<string, BucketConfig> = {
     name: 'content-cms',
     isPublic: true,
     maxSizeKb: 10240, // 10 MB
-    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'],
+    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/avif'],
   },
   'public-media': {
     name: 'public-media',
     isPublic: true,
     maxSizeKb: 10240, // 10 MB
-    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'],
+    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/avif', 'application/pdf'],
   },
 };
 
@@ -81,15 +82,24 @@ export class StorageService {
       }
     }
 
-    // Cloudflare R2 / S3 client configuration
-    this.r2AccountId = process.env.R2_ACCOUNT_ID;
-    const r2AccessKey = process.env.R2_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID;
-    const r2SecretKey = process.env.R2_SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY;
+    // Cloudflare R2 / S3 client configuration (supports both CLOUDFLARE_R2_* and legacy R2_* / AWS_* env vars)
+    this.r2AccountId = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.R2_ACCOUNT_ID;
+    const r2AccessKey =
+      process.env.CLOUDFLARE_R2_ACCESS_KEY_ID ||
+      process.env.R2_ACCESS_KEY_ID ||
+      process.env.AWS_ACCESS_KEY_ID;
+    const r2SecretKey =
+      process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY ||
+      process.env.R2_SECRET_ACCESS_KEY ||
+      process.env.AWS_SECRET_ACCESS_KEY;
+    const r2Endpoint =
+      process.env.CLOUDFLARE_R2_ENDPOINT ||
+      (this.r2AccountId ? `https://${this.r2AccountId}.r2.cloudflarestorage.com` : undefined);
 
-    if (this.r2AccountId && r2AccessKey && r2SecretKey) {
+    if (r2Endpoint && r2AccessKey && r2SecretKey) {
       this.s3Client = new S3Client({
         region: 'auto',
-        endpoint: `https://${this.r2AccountId}.r2.cloudflarestorage.com`,
+        endpoint: r2Endpoint,
         credentials: {
           accessKeyId: r2AccessKey,
           secretAccessKey: r2SecretKey,
@@ -118,7 +128,10 @@ export class StorageService {
   /**
    * Generates a presigned direct upload URL with provider-enforced constraints (Doc 10 §6)
    */
-  async generatePresignedUploadUrl(dto: PresignedUrlDto): Promise<{
+  async generatePresignedUploadUrl(
+    dto: PresignedUrlDto,
+    session?: any,
+  ): Promise<{
     ok: boolean;
     uploadUrl: string;
     key: string;
@@ -129,6 +142,16 @@ export class StorageService {
     fields?: Record<string, string>;
     headers?: Record<string, string>;
   }> {
+    // Permission guard: content-cms is strictly restricted to authenticated administrators
+    if (dto.bucket === 'content-cms') {
+      if (!session || (session.role !== 'super_admin' && session.role !== 'sub_admin')) {
+        throw new ForbiddenException({
+          error: 'FORBIDDEN_CONTENT_UPLOAD',
+          message: 'Content CMS uploads are strictly restricted to administrators.',
+        });
+      }
+    }
+
     const config = BUCKET_CONFIGS[dto.bucket];
     if (!config) {
       throw new BadRequestException('INVALID_BUCKET');
@@ -143,17 +166,81 @@ export class StorageService {
       throw new BadRequestException('FILE_TOO_LARGE');
     }
 
-    // Sanitize filename and create unique object key
+    // Sanitize filename and determine extension
     const sanitizedFileName = dto.fileName.replace(/[^a-zA-Z0-9_.-]/g, '_');
-    const key = `${Date.now()}-${crypto.randomUUID()}-${sanitizedFileName}`;
+    const extMatch = sanitizedFileName.match(/\.([a-zA-Z0-9]+)$/);
+    const ext = extMatch ? extMatch[1].toLowerCase() : 'jpg';
+
+    // Structured server-controlled key generation for CMS uploads
+    let key: string;
+    if (dto.bucket === 'content-cms') {
+      const sanitizedContentId = (dto.contentId || 'general')
+        .replace(/[^a-zA-Z0-9_-]/g, '_')
+        .slice(0, 64);
+      const section = dto.section === 'events' ? 'events' : 'plans';
+      const purpose = dto.purpose === 'gallery' ? 'gallery' : 'cover';
+
+      if (section === 'plans') {
+        key = `prime-view/plans/${sanitizedContentId}/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+      } else {
+        key = `prime-view/events/${sanitizedContentId}/${purpose}/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+      }
+    } else {
+      key = `${Date.now()}-${crypto.randomUUID()}-${sanitizedFileName}`;
+    }
+
     const maxSizeBytes = config.maxSizeKb * 1024;
     const expiresIn = 900; // 15 minutes
 
-    // ── 1. Cloudflare R2 Presigned POST (Only when R2 Account ID is explicitly configured) ──
-    if (this.s3Client && this.r2AccountId && (dto.bucket === 'public-media' || dto.bucket === 'content-cms')) {
+    // Determine configured Cloudflare R2 bucket name
+    const r2BucketName =
+      (dto.bucket === 'content-cms' && process.env.CLOUDFLARE_R2_BUCKET_NAME)
+        ? process.env.CLOUDFLARE_R2_BUCKET_NAME
+        : dto.bucket;
+
+    // Determine public delivery base URL (never private S3 API endpoint)
+    const publicDeliveryBase = (
+      process.env.CLOUDFLARE_R2_PUBLIC_BASE_URL ||
+      process.env.R2_PUBLIC_URL ||
+      ''
+    ).replace(/\/+$/, '');
+
+    // ── 1. Cloudflare R2 / S3 Direct Presigned PUT / POST ──
+    if (this.s3Client && (dto.bucket === 'public-media' || dto.bucket === 'content-cms')) {
       try {
+        // For content-cms, generate a direct PutObjectCommand signed URL with bound Content-Type
+        if (dto.bucket === 'content-cms') {
+          const putCommand = new PutObjectCommand({
+            Bucket: r2BucketName,
+            Key: key,
+            ContentType: normalizedMime,
+          });
+
+          const uploadUrl = await getSignedUrl(this.s3Client, putCommand, {
+            expiresIn,
+          });
+
+          const fileUrl = publicDeliveryBase
+            ? `${publicDeliveryBase}/${key}`
+            : `${this.supabaseUrl}/storage/v1/object/public/${dto.bucket}/${key}`;
+
+          return {
+            ok: true,
+            uploadUrl,
+            key,
+            bucket: dto.bucket,
+            fileUrl,
+            expiresIn,
+            method: 'PUT',
+            headers: {
+              'Content-Type': normalizedMime,
+            },
+          };
+        }
+
+        // For public-media or legacy POST upload:
         const presignedPost = await createPresignedPost(this.s3Client, {
-          Bucket: dto.bucket,
+          Bucket: r2BucketName,
           Key: key,
           Conditions: [
             ['content-length-range', 1, maxSizeBytes],
@@ -165,9 +252,9 @@ export class StorageService {
           Expires: expiresIn,
         });
 
-        const fileUrl = config.isPublic
-          ? `${process.env.R2_PUBLIC_URL || `${this.supabaseUrl}/storage/v1/object/public`}/${dto.bucket}/${key}`
-          : `${dto.bucket}:${key}`;
+        const fileUrl = publicDeliveryBase
+          ? `${publicDeliveryBase}/${key}`
+          : `${this.supabaseUrl}/storage/v1/object/public/${dto.bucket}/${key}`;
 
         return {
           ok: true,
@@ -179,8 +266,8 @@ export class StorageService {
           method: 'POST',
           fields: presignedPost.fields,
         };
-      } catch (err) {
-        this.logger.warn(`S3 presigned post creation failed, falling back: ${err.message}`);
+      } catch (err: any) {
+        this.logger.warn(`S3 presigned upload generation failed, falling back: ${err.message}`);
       }
     }
 
@@ -405,63 +492,114 @@ export class StorageService {
     let bufferToInspect: Buffer | undefined = contentBuffer;
 
     if (!bufferToInspect || bufferToInspect.length === 0) {
-      const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-      if (!this.supabaseUrl || !serviceKey) {
-        return { valid: false, error: 'STORAGE_UNAVAILABLE' };
-      }
+      // Try Cloudflare R2 / S3 first if configured for content-cms or public-media
+      if (this.s3Client && (bucket === 'content-cms' || bucket === 'public-media')) {
+        const r2Bucket =
+          (bucket === 'content-cms' && process.env.CLOUDFLARE_R2_BUCKET_NAME)
+            ? process.env.CLOUDFLARE_R2_BUCKET_NAME
+            : bucket;
 
-      // Normalize key (strip leading bucket name or slashes if present)
-      let objectPath = cleanKey;
-      if (objectPath.startsWith(`${bucket}/`)) {
-        objectPath = objectPath.substring(bucket.length + 1);
-      } else if (objectPath.startsWith(`/${bucket}/`)) {
-        objectPath = objectPath.substring(bucket.length + 2);
-      }
-      if (objectPath.startsWith('/')) {
-        objectPath = objectPath.substring(1);
-      }
+        try {
+          const head = await this.s3Client.send(
+            new HeadObjectCommand({
+              Bucket: r2Bucket,
+              Key: cleanKey,
+            }),
+          );
 
-      try {
-        const downloadUrl = `${this.supabaseUrl}/storage/v1/object/authenticated/${bucket}/${objectPath}`;
-        const res = await fetch(downloadUrl, {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${serviceKey}`,
-            apikey: serviceKey,
-          },
-        });
+          if (!head.ContentLength || head.ContentLength <= 0) {
+            return { valid: false, error: 'EMPTY_FILE' };
+          }
+          if (head.ContentLength > limitBytes) {
+            return { valid: false, error: 'FILE_TOO_LARGE', sizeBytes: head.ContentLength };
+          }
 
-        if (!res.ok) {
-          if (res.status === 404) {
+          // Download stream to verify real image signature / magic bytes
+          const getRes = await this.s3Client.send(
+            new GetObjectCommand({
+              Bucket: r2Bucket,
+              Key: cleanKey,
+            }),
+          );
+
+          if (getRes.Body) {
+            const stream = getRes.Body as Readable;
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            for await (const chunk of stream) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              totalBytes += chunk.length;
+              if (totalBytes > 65536) break; // Read first 64KB for full image header verification
+            }
+            bufferToInspect = Buffer.concat(chunks);
+          }
+        } catch (s3Err: any) {
+          if (s3Err.name === 'NotFound' || s3Err.name === 'NoSuchKey' || s3Err.$metadata?.httpStatusCode === 404) {
             return { valid: false, error: 'STORAGE_OBJECT_MISSING' };
           }
-          if (res.status === 401 || res.status === 403) {
-            return { valid: false, error: 'STORAGE_FORBIDDEN' };
-          }
-
-          // Check if Supabase returned a JSON error payload
-          const errorJson = await res.json().catch(() => null);
-          if (
-            errorJson?.statusCode === '404' ||
-            errorJson?.error === 'not_found' ||
-            errorJson?.code === 'NoSuchKey'
-          ) {
-            return { valid: false, error: 'STORAGE_OBJECT_MISSING' };
-          }
-          if (errorJson?.statusCode === '401' || errorJson?.statusCode === '403') {
-            return { valid: false, error: 'STORAGE_FORBIDDEN' };
-          }
-
-          return { valid: false, error: 'STORAGE_UNAVAILABLE' };
+          this.logger.warn(`S3 verification retrieval failed: ${s3Err.message}`);
         }
-
-        const arrayBuf = await res.arrayBuffer();
-        bufferToInspect = Buffer.from(arrayBuf);
-      } catch (networkErr: any) {
-        this.logger.error(`Storage HTTP GET inspection failed: ${networkErr.message}`);
-        return { valid: false, error: 'STORAGE_UNAVAILABLE' };
       }
-    }
+
+        if (!bufferToInspect || bufferToInspect.length === 0) {
+          const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+          if (!this.supabaseUrl || !serviceKey) {
+            return { valid: false, error: 'STORAGE_UNAVAILABLE' };
+          }
+
+          // Normalize key (strip leading bucket name or slashes if present)
+          let objectPath = cleanKey;
+          if (objectPath.startsWith(`${bucket}/`)) {
+            objectPath = objectPath.substring(bucket.length + 1);
+          } else if (objectPath.startsWith(`/${bucket}/`)) {
+            objectPath = objectPath.substring(bucket.length + 2);
+          }
+          if (objectPath.startsWith('/')) {
+            objectPath = objectPath.substring(1);
+          }
+
+          try {
+            const downloadUrl = `${this.supabaseUrl}/storage/v1/object/authenticated/${bucket}/${objectPath}`;
+            const res = await fetch(downloadUrl, {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${serviceKey}`,
+                apikey: serviceKey,
+              },
+            });
+
+            if (!res.ok) {
+              if (res.status === 404) {
+                return { valid: false, error: 'STORAGE_OBJECT_MISSING' };
+              }
+              if (res.status === 401 || res.status === 403) {
+                return { valid: false, error: 'STORAGE_FORBIDDEN' };
+              }
+
+              // Check if Supabase returned a JSON error payload
+              const errorJson = await res.json().catch(() => null);
+              if (
+                errorJson?.statusCode === '404' ||
+                errorJson?.error === 'not_found' ||
+                errorJson?.code === 'NoSuchKey'
+              ) {
+                return { valid: false, error: 'STORAGE_OBJECT_MISSING' };
+              }
+              if (errorJson?.statusCode === '401' || errorJson?.statusCode === '403') {
+                return { valid: false, error: 'STORAGE_FORBIDDEN' };
+              }
+
+              return { valid: false, error: 'STORAGE_UNAVAILABLE' };
+            }
+
+            const arrayBuf = await res.arrayBuffer();
+            bufferToInspect = Buffer.from(arrayBuf);
+          } catch (networkErr: any) {
+            this.logger.error(`Storage HTTP GET inspection failed: ${networkErr.message}`);
+            return { valid: false, error: 'STORAGE_UNAVAILABLE' };
+          }
+        }
+      }
 
     // Check 3: Genuine byte-level size & magic number inspection
     const realSize = bufferToInspect.length;

@@ -80,6 +80,7 @@ async function bootstrap() {
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, Origin, X-Requested-With, Idempotency-Key');
+      res.setHeader('Access-Control-Expose-Headers', 'Server-Timing');
     }
     if (req.method === 'OPTIONS') {
       return res.status(204).end();
@@ -97,6 +98,7 @@ async function bootstrap() {
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Origin', 'X-Requested-With', 'Idempotency-Key'],
+    exposedHeaders: ['Server-Timing'],
     credentials: true,
     optionsSuccessStatus: 204,
   });
@@ -124,4 +126,3 @@ async function bootstrap() {
   await app.listen(process.env.PORT ?? 3001);
 }
 bootstrap();
-
