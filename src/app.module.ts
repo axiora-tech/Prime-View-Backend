@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
-import { APP_GUARD } from '@nestjs/core';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { PrismaModule } from './prisma/prisma.module';
+import { CacheModule } from './common/cache/cache.module';
 import { AuthModule } from './auth/auth.module';
 import { BlocksModule } from './blocks/blocks.module';
 import { PlotsModule } from './plots/plots.module';
@@ -15,6 +16,7 @@ import { SweepModule } from './sweep/sweep.module';
 import { StorageModule } from './storage/storage.module';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { AppThrottlerGuard } from './common/guards/app-throttler.guard';
+import { ServerTimingInterceptor } from './common/interceptors/server-timing.interceptor';
 import { SalesModule } from './sales/sales.module';
 import { InventoryModule } from './inventory/inventory.module';
 import { HealthModule } from './health/health.module';
@@ -29,6 +31,7 @@ import { BookingRequestsModule } from './booking-requests/booking-requests.modul
       limit: 120,
     }]),
     PrismaModule,
+    CacheModule,
     RealtimeModule,
     AuthModule,
     BlocksModule,
@@ -53,6 +56,10 @@ import { BookingRequestsModule } from './booking-requests/booking-requests.modul
     {
       provide: APP_GUARD,
       useClass: AppThrottlerGuard,
+    },
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: ServerTimingInterceptor,
     },
   ],
 })

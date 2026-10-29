@@ -1,5 +1,6 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaClient, Prisma } from '@prisma/client';
+import { RequestContext } from '../common/context/request-context';
 
 export interface ScopedSession {
   role: string;
@@ -50,11 +51,30 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       }
     }
 
+    const isDev = process.env.NODE_ENV !== 'production' || process.env.ENABLE_PERF_LOGGING === 'true';
+
     super({
       datasources: datasourceUrl ? { db: { url: datasourceUrl } } : undefined,
-      log: process.env.NODE_ENV === 'development' ? ['warn', 'error'] : ['error'],
+      log: isDev
+        ? [
+            { emit: 'stdout', level: 'warn' },
+            { emit: 'stdout', level: 'error' },
+          ]
+        : [{ emit: 'stdout', level: 'error' }],
       ...(options || {}),
     });
+
+    if (isDev) {
+      this.$use(async (params, next) => {
+        const start = performance.now();
+        try {
+          return await next(params);
+        } finally {
+          const duration = performance.now() - start;
+          RequestContext.recordQuery(duration);
+        }
+      });
+    }
 
     this.instanceId = currentInstance;
     console.log(`[PrismaService] Initialized instance #${this.instanceId} (Total active: ${PrismaService.instanceCount})`);

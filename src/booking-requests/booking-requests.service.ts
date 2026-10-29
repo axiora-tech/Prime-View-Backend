@@ -749,42 +749,52 @@ export class BookingRequestsService {
         const isPendingFilter = where.status === 'pending';
         const pendingWhere = { status: 'pending' };
 
-        const [total, maybePending, requests] = await Promise.all([
-          tx.bookingRequest.count({ where }),
-          isPendingFilter ? Promise.resolve(null) : tx.bookingRequest.count({ where: pendingWhere }),
-          tx.bookingRequest.findMany({
-            where,
-            include: {
-              plot: {
-                select: {
-                  id: true,
-                  plotNumber: true,
-                  size: true,
-                  price: true,
-                  blockId: true,
-                  status: true,
-                },
-              },
-              requestedByAdmin: {
-                select: {
-                  id: true,
-                  fullName: true,
-                  username: true,
-                },
-              },
-              decidedByAdmin: {
-                select: {
-                  id: true,
-                  fullName: true,
-                  username: true,
-                },
+        const requests = await tx.bookingRequest.findMany({
+          where,
+          include: {
+            plot: {
+              select: {
+                id: true,
+                plotNumber: true,
+                size: true,
+                price: true,
+                blockId: true,
+                status: true,
               },
             },
-            orderBy: { createdAt: 'desc' },
-            skip,
-            take: pageSize,
-          }),
-        ]);
+            requestedByAdmin: {
+              select: {
+                id: true,
+                fullName: true,
+                username: true,
+              },
+            },
+            decidedByAdmin: {
+              select: {
+                id: true,
+                fullName: true,
+                username: true,
+              },
+            },
+          },
+          orderBy: { createdAt: 'desc' },
+          skip,
+          take: pageSize,
+        });
+
+        let total = 0;
+        let maybePending: number | null = null;
+        if (page === 1 && requests.length < pageSize) {
+          total = requests.length;
+          maybePending = isPendingFilter ? total : (await tx.bookingRequest.count({ where: pendingWhere }));
+        } else {
+          const [totalCnt, pendingCnt] = await Promise.all([
+            tx.bookingRequest.count({ where }),
+            isPendingFilter ? Promise.resolve(null) : tx.bookingRequest.count({ where: pendingWhere }),
+          ]);
+          total = totalCnt;
+          maybePending = pendingCnt;
+        }
 
         const pendingCount = isPendingFilter ? total : (maybePending ?? 0);
 
