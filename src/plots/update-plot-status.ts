@@ -91,6 +91,12 @@ export async function maybeAllotIfFullyPaid(
         bookingId,
         feeType: 'plot_one_time',
       },
+      select: {
+        id: true,
+        amount: true,
+        paidAmount: true,
+        status: true,
+      },
     });
 
     if (
@@ -122,7 +128,12 @@ export async function maybeAllotIfFullyPaid(
         in: ['plot_downpayment', 'plot_installment', 'plot_biannual', 'plot_possession'],
       },
     },
-    include: {
+    select: {
+      id: true,
+      feeType: true,
+      amount: true,
+      paidAmount: true,
+      status: true,
       allocations: {
         include: { receipt: true },
       },

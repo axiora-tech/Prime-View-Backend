@@ -1067,6 +1067,11 @@ export class CustomersService {
           where: {
             booking: { plotId: plot.id },
           },
+          select: {
+            id: true,
+            paidAmount: true,
+            status: true,
+          },
         });
         const hasPaidBill = existingPlotBills.some((b) => Number(b.paidAmount) > 0 || b.status === PaymentStatus.paid);
         if (hasPaidBill) {
@@ -2128,6 +2133,11 @@ export class CustomersService {
           where: {
             booking: { plotId: plot.id },
           },
+          select: {
+            id: true,
+            paidAmount: true,
+            status: true,
+          },
         });
         const hasPaidBill = existingPlotBills.some((b) => Number(b.paidAmount) > 0 || b.status === PaymentStatus.paid);
         if (hasPaidBill) {
@@ -2458,6 +2468,11 @@ export class CustomersService {
         const existingPlotBills = await tx.paymentRecord.findMany({
           where: {
             booking: { plotId: plot.id },
+          },
+          select: {
+            id: true,
+            paidAmount: true,
+            status: true,
           },
         });
         const hasPaidBill = existingPlotBills.some((b) => Number(b.paidAmount) > 0 || b.status === PaymentStatus.paid);
