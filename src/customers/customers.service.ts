@@ -543,6 +543,145 @@ export class CustomersService {
   }
 
   /**
+   * GET /customers/:customerId/bookings/:bookingId/plan
+   * Minimal selected fields for printable installment plan with strict block scoping (404 on out-of-scope).
+   */
+  async getBookingInstallmentPlan(customerId: string, bookingId: string, session: any) {
+    if (session.role === 'customer' && session.customerId !== customerId) {
+      throw new ForbiddenException({
+        reason: 'IDENTITY_REJECTED',
+        message: 'You can only view your own installment plan',
+      });
+    }
+
+    const customer = await this.prisma.withScopedSession(session, async (tx) => {
+      return tx.customer.findUnique({
+        where: { id: customerId },
+        select: {
+          id: true,
+          fullName: true,
+          fatherOrHusbandName: true,
+          cnic: true,
+          membershipNo: true,
+          mailingAddress: true,
+          city: true,
+          phone: true,
+        },
+      });
+    });
+
+    if (!customer) {
+      throw new NotFoundException('Customer not found');
+    }
+
+    const booking = await this.prisma.withScopedSession(session, async (tx) => {
+      return tx.booking.findFirst({
+        where: {
+          id: bookingId,
+          customerId: customerId,
+        },
+        select: {
+          id: true,
+          customerId: true,
+          plotId: true,
+          paymentType: true,
+          status: true,
+          bookingDate: true,
+          paperInstallmentRef: true,
+          paymentReference: true,
+          installmentPlan: true,
+          plot: {
+            select: {
+              id: true,
+              plotNumber: true,
+              blockId: true,
+              size: true,
+              category: true,
+              price: true,
+              block: {
+                select: {
+                  id: true,
+                  name: true,
+                },
+              },
+            },
+          },
+          payments: {
+            orderBy: [
+              { dueDate: 'asc' },
+              { installmentNumber: 'asc' },
+            ],
+            select: {
+              id: true,
+              feeType: true,
+              installmentNumber: true,
+              dueDate: true,
+              amount: true,
+              paidAmount: true,
+              status: true,
+              allocations: {
+                select: {
+                  id: true,
+                  amountApplied: true,
+                  allocationType: true,
+                  receipt: {
+                    select: {
+                      id: true,
+                      slipNumber: true,
+                      status: true,
+                      verifiedAt: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+    });
+
+    if (!booking) {
+      throw new NotFoundException('Booking not found');
+    }
+
+    // Sub-admin block scope enforcement: must return 404 if booking is outside assigned blocks
+    if (session.role !== 'super_admin' && session.role !== 'customer') {
+      const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+      if (!booking.plot?.blockId || !assigned.includes(booking.plot.blockId)) {
+        throw new NotFoundException('Booking not found or out of scope');
+      }
+    }
+
+    return {
+      customer,
+      booking: {
+        id: booking.id,
+        customerId: booking.customerId,
+        plotId: booking.plotId,
+        paymentType: booking.paymentType,
+        status: booking.status,
+        bookingDate: booking.bookingDate,
+        paperInstallmentRef: booking.paperInstallmentRef,
+        paymentReference: booking.paymentReference,
+        installmentPlan: booking.installmentPlan,
+        plot: {
+          ...booking.plot,
+          price: booking.plot?.price !== undefined && booking.plot?.price !== null ? Number(booking.plot.price) : 0,
+        },
+        payments: booking.payments.map((p) => ({
+          ...p,
+          amount: Number(p.amount),
+          paidAmount: Number(p.paidAmount),
+          allocations: (p.allocations || []).map((a) => ({
+            ...a,
+            amountApplied: Number(a.amountApplied),
+          })),
+        })),
+      },
+    };
+  }
+
+  /**
    * 1. POST /customers/minimal-booking
    * Minimal Sub Admin Quick Booking Flow (Change Request 07 §5).
    * Creates Customer (minimal, credentialsPending: true) + Booking + flips Plot to booked in 1 atomic transaction.
@@ -1772,26 +1911,7 @@ export class CustomersService {
           },
         });
       }
-      if (dto.cnicCopyUrl && !dto.cnicCopyUrl.includes('placeholder')) {
-        await tx.customerDocument.upsert({
-          where: { id: `cdoc-${booking.id}-cnic` },
-          create: {
-            id: `cdoc-${booking.id}-cnic`,
-            customerId: effectiveCustomer.id,
-            bookingId: booking.id,
-            type: DocumentType.cnic_copy,
-            fileName: 'applicant_cnic.pdf',
-            fileUrl: dto.cnicCopyUrl,
-            fileSizeKb: 500,
-            uploadedById: session.adminId || session.username || 'system',
-          },
-          update: {
-            customerId: effectiveCustomer.id,
-            fileUrl: dto.cnicCopyUrl,
-            uploadedById: session.adminId || session.username || 'system',
-          },
-        });
-      }
+      // Note: cnicCopyUrl CustomerDocument creation deprecated to enforce Applicant-Photo only compliance
 
       // 8. Delete prior PLOT_BOOKED audits for this booking and write one unified PLOT_BOOKED audit
       await tx.auditEntry.deleteMany({
@@ -2718,10 +2838,10 @@ export class CustomersService {
       }
     }
 
-    if (dto.type === DocumentType.other && (!dto.label || !dto.label.trim())) {
+    if (dto.type !== DocumentType.applicant_photo) {
       throw new BadRequestException({
-        error: 'LABEL_REQUIRED',
-        message: 'A descriptive label is required when document type is "other".',
+        error: 'COMPLIANCE_VIOLATION',
+        message: 'Customer documents accept only applicant_photo. Other document types are deprecated.',
       });
     }
 
