@@ -2355,6 +2355,28 @@ export class CustomersService {
         },
       });
 
+      // Optional Applicant Photo Document (Only when non-empty and not placeholder)
+      if (dto.applicantPhotoUrl && !dto.applicantPhotoUrl.includes('placeholder')) {
+        await tx.customerDocument.upsert({
+          where: { id: `cdoc-${bookingId}-photo` },
+          create: {
+            id: `cdoc-${bookingId}-photo`,
+            customerId: customer.id,
+            bookingId,
+            type: DocumentType.applicant_photo,
+            fileName: 'applicant_photo.jpg',
+            fileUrl: dto.applicantPhotoUrl,
+            fileSizeKb: 250,
+            uploadedById: session.adminId || session.username || 'system',
+          },
+          update: {
+            customerId: customer.id,
+            fileUrl: dto.applicantPhotoUrl,
+            uploadedById: session.adminId || session.username || 'system',
+          },
+        });
+      }
+
       // 8. Write one PLOT_BOOKED audit in that same save with plotId, customerId, bookingId, paymentType, and salePrice set to the saved price
       await tx.auditEntry.create({
         data: {
