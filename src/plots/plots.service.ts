@@ -1313,7 +1313,14 @@ export class PlotsService {
         include: {
           bookings: {
             include: {
-              payments: true,
+              payments: {
+                select: {
+                  id: true,
+                  feeType: true,
+                  paidAmount: true,
+                  status: true,
+                },
+              },
             },
           },
         },

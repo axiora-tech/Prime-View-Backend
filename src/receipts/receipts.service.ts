@@ -354,7 +354,18 @@ export class ReceiptsService {
         },
         include: {
           plot: { include: { block: true } },
-          payments: true,
+          payments: {
+            select: {
+              id: true,
+              bookingId: true,
+              feeType: true,
+              installmentNumber: true,
+              dueDate: true,
+              amount: true,
+              paidAmount: true,
+              status: true,
+            },
+          },
         },
       });
 
@@ -1121,7 +1132,21 @@ export class ReceiptsService {
       }
       return tx.booking.findFirst({
         where: whereClause,
-        include: { payments: true, plot: true },
+        include: {
+          payments: {
+            select: {
+              id: true,
+              bookingId: true,
+              feeType: true,
+              installmentNumber: true,
+              dueDate: true,
+              amount: true,
+              paidAmount: true,
+              status: true,
+            },
+          },
+          plot: true,
+        },
       });
     });
 
@@ -1320,7 +1345,7 @@ export class ReceiptsService {
 
     const now = new Date();
     const year = now.getFullYear();
-    const formatVersion = Number(process.env.RECEIPT_NUMBER_FORMAT_VERSION || '1');
+    const formatVersion = Number(process.env.RECEIPT_NUMBER_FORMAT_VERSION || '2');
 
     let activeSlipNumber: string | null = null;
     let activeReservationId: string | null = null;
@@ -1528,6 +1553,9 @@ export class ReceiptsService {
         }
 
         // ── 4. RESERVE SLIP NUMBER (3 tries on unique collision, then 503) ──
+        // Acquire transaction-scoped advisory lock to prevent concurrent slip allocation race
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('receipt_reservation_lock'))`;
+
         let slipNumber: string | null = null;
         let reservationId: string | null = null;
 
@@ -1536,12 +1564,16 @@ export class ReceiptsService {
             ? generateSlipNumber(year)
             : `PV-SLIP-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-          // Check against pre-existing receipts in ReceiptSubmission
+          // Check against pre-existing receipts in ReceiptSubmission and ManualReceipt
           const existingInReceipts = await tx.receiptSubmission.findUnique({
             where: { slipNumber: candidate },
             select: { id: true },
           });
-          if (existingInReceipts) {
+          const existingInManual = await tx.manualReceipt.findUnique({
+            where: { slipNumber: candidate },
+            select: { id: true },
+          });
+          if (existingInReceipts || existingInManual) {
             if (attempt === 3) {
               throw new ServiceUnavailableException({
                 error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
@@ -2219,93 +2251,15 @@ export class ReceiptsService {
         });
       }
 
-      // If paymentKind is balloon, or any PaymentAllocation exists: return 409
-      if (receipt.paymentKind === 'balloon') {
-        throw new ConflictException({
-          error: 'BALLOON_RECEIPT_CANNOT_BE_CANCELLED',
-          message: 'Balloon payment receipts cannot be cancelled.',
-        });
-      }
-
-      if (receipt.allocations && receipt.allocations.length > 0) {
-        throw new ConflictException({
-          error: 'RECEIPT_HAS_ALLOCATIONS',
-          message: 'Receipts with payment allocations cannot be cancelled.',
-        });
-      }
-
-      if (!receipt.paymentRecordId) {
-        throw new ConflictException({
-          error: 'NO_PAYMENT_RECORD',
-          message: 'Receipt has no associated payment record.',
-        });
-      }
-
-      const payment = await tx.paymentRecord.findUnique({
-        where: { id: receipt.paymentRecordId },
-      });
-
-      if (!payment) {
-        throw new ConflictException({
-          error: 'PAYMENT_RECORD_NOT_FOUND',
-          message: 'Associated payment record not found.',
-        });
-      }
-
-      // If paidAmount is not equal to this receipt's amount: return 409
-      if (Number(payment.paidAmount) !== Number(receipt.amount)) {
-        throw new ConflictException({
-          error: 'PAID_AMOUNT_MISMATCH',
-          message: 'Payment record paidAmount does not match receipt amount.',
-        });
-      }
-
-      // If another verified receipt points at the same paymentRecordId: return 409
-      const conflictingReceipt = await tx.receiptSubmission.findFirst({
-        where: {
-          paymentRecordId: receipt.paymentRecordId,
-          status: 'verified',
-          NOT: { id: receipt.id },
-        },
-      });
-
-      if (conflictingReceipt) {
-        throw new ConflictException({
-          error: 'CONFLICTING_RECEIPT',
-          message: 'Another verified receipt points to the same payment record.',
-        });
-      }
-
-      // If paidDate does not match this receipt's payment date, or transactionRef does not match: return 409
-      const paymentDateStr = payment.paidDate
-        ? (payment.paidDate instanceof Date
-            ? payment.paidDate.toISOString().split('T')[0]
-            : String(payment.paidDate).split('T')[0])
-        : null;
-      const receiptDateStr = receipt.paymentDate
-        ? (receipt.paymentDate instanceof Date
-            ? receipt.paymentDate.toISOString().split('T')[0]
-            : String(receipt.paymentDate).split('T')[0])
-        : null;
-
-      if (!paymentDateStr || paymentDateStr !== receiptDateStr) {
-        throw new ConflictException({
-          error: 'PAID_DATE_MISMATCH',
-          message: 'Payment record paidDate does not match receipt paymentDate.',
-        });
-      }
-
-      if (
-        !payment.transactionRef ||
-        payment.transactionRef.trim() !== receipt.transactionRef.trim()
-      ) {
-        throw new ConflictException({
-          error: 'TRANSACTION_REF_MISMATCH',
-          message: 'Payment record transactionRef does not match receipt transactionRef.',
-        });
-      }
-
       const now = new Date();
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+
+      const isBalloonReceipt =
+        receipt.paymentKind === 'balloon' ||
+        (receipt.allocations && receipt.allocations.length > 0);
+
+      let updatedPayment: any = null;
 
       // ── 5. EXECUTE CANCELLATION & PAYMENT ROLLBACK ───────────────────────
       // A. Receipt status becomes cancelled
@@ -2320,23 +2274,142 @@ export class ReceiptsService {
         },
       });
 
-      // B. Payment status becomes overdue when dueDate is before today, otherwise pending; or partially_paid if partial money remains
-      const startOfToday = new Date();
-      startOfToday.setHours(0, 0, 0, 0);
-      const isOverdue = payment.dueDate ? new Date(payment.dueDate) < startOfToday : false;
-      const remainingPaid = Math.max(0, Number(payment.paidAmount || 0) - Number(receipt.amount));
-      const isFullyPaid = remainingPaid >= Number(payment.amount);
-      const newPaymentStatus = isFullyPaid ? 'paid' : (remainingPaid > 0 ? 'partially_paid' : (isOverdue ? 'overdue' : 'pending'));
+      if (isBalloonReceipt) {
+        // ── 5A. MULTI-INSTALLMENT BALLOON PAYMENT ROLLBACK ──────────────────
+        // Roll back every allocation originating from this balloon receipt
+        const allocations = receipt.allocations || [];
+        for (const alloc of allocations) {
+          const payment = await tx.paymentRecord.findUnique({
+            where: { id: alloc.paymentRecordId },
+          });
+          if (!payment) continue;
 
-      const updatedPayment = await tx.paymentRecord.update({
-        where: { id: payment.id },
-        data: {
-          status: newPaymentStatus,
-          paidAmount: remainingPaid,
-          paidDate: remainingPaid > 0 ? payment.paidDate : null,
-          transactionRef: remainingPaid > 0 ? payment.transactionRef : null,
-        },
-      });
+          const remainingPaid = Math.max(
+            0,
+            Number(payment.paidAmount || 0) - Number(alloc.amountApplied),
+          );
+          const isOverdue = payment.dueDate ? new Date(payment.dueDate) < startOfToday : false;
+          const isFullyPaid = remainingPaid >= Number(payment.amount);
+          const newPaymentStatus = isFullyPaid
+            ? 'paid'
+            : remainingPaid > 0
+              ? 'partially_paid'
+              : isOverdue
+                ? 'overdue'
+                : 'pending';
+
+          const updated = await tx.paymentRecord.update({
+            where: { id: payment.id },
+            data: {
+              status: newPaymentStatus,
+              paidAmount: remainingPaid,
+              paidDate: remainingPaid > 0 ? payment.paidDate : null,
+              transactionRef: remainingPaid > 0 ? payment.transactionRef : null,
+            },
+          });
+
+          if (!updatedPayment) {
+            updatedPayment = updated;
+          }
+        }
+
+        if (!updatedPayment) {
+          updatedPayment = { id: receiptId, status: 'cancelled', paidAmount: 0 };
+        }
+      } else {
+        // ── 5B. REGULAR SINGLE-BILL RECEIPT ROLLBACK ────────────────────────
+        if (!receipt.paymentRecordId) {
+          throw new ConflictException({
+            error: 'NO_PAYMENT_RECORD',
+            message: 'Receipt has no associated payment record.',
+          });
+        }
+
+        const payment = await tx.paymentRecord.findUnique({
+          where: { id: receipt.paymentRecordId },
+        });
+
+        if (!payment) {
+          throw new ConflictException({
+            error: 'PAYMENT_RECORD_NOT_FOUND',
+            message: 'Associated payment record not found.',
+          });
+        }
+
+        // If paidAmount is not equal to this receipt's amount: return 409
+        if (Number(payment.paidAmount) !== Number(receipt.amount)) {
+          throw new ConflictException({
+            error: 'PAID_AMOUNT_MISMATCH',
+            message: 'Payment record paidAmount does not match receipt amount.',
+          });
+        }
+
+        // If another verified receipt points at the same paymentRecordId: return 409
+        const conflictingReceipt = await tx.receiptSubmission.findFirst({
+          where: {
+            paymentRecordId: receipt.paymentRecordId,
+            status: 'verified',
+            NOT: { id: receipt.id },
+          },
+        });
+
+        if (conflictingReceipt) {
+          throw new ConflictException({
+            error: 'CONFLICTING_RECEIPT',
+            message: 'Another verified receipt points to the same payment record.',
+          });
+        }
+
+        // If paidDate does not match this receipt's payment date, or transactionRef does not match: return 409
+        const paymentDateStr = payment.paidDate
+          ? (payment.paidDate instanceof Date
+              ? payment.paidDate.toISOString().split('T')[0]
+              : String(payment.paidDate).split('T')[0])
+          : null;
+        const receiptDateStr = receipt.paymentDate
+          ? (receipt.paymentDate instanceof Date
+              ? receipt.paymentDate.toISOString().split('T')[0]
+              : String(receipt.paymentDate).split('T')[0])
+          : null;
+
+        if (!paymentDateStr || paymentDateStr !== receiptDateStr) {
+          throw new ConflictException({
+            error: 'PAID_DATE_MISMATCH',
+            message: 'Payment record paidDate does not match receipt paymentDate.',
+          });
+        }
+
+        if (
+          !payment.transactionRef ||
+          payment.transactionRef.trim() !== receipt.transactionRef.trim()
+        ) {
+          throw new ConflictException({
+            error: 'TRANSACTION_REF_MISMATCH',
+            message: 'Payment record transactionRef does not match receipt transactionRef.',
+          });
+        }
+
+        const isOverdue = payment.dueDate ? new Date(payment.dueDate) < startOfToday : false;
+        const remainingPaid = Math.max(0, Number(payment.paidAmount || 0) - Number(receipt.amount));
+        const isFullyPaid = remainingPaid >= Number(payment.amount);
+        const newPaymentStatus = isFullyPaid
+          ? 'paid'
+          : remainingPaid > 0
+            ? 'partially_paid'
+            : isOverdue
+              ? 'overdue'
+              : 'pending';
+
+        updatedPayment = await tx.paymentRecord.update({
+          where: { id: payment.id },
+          data: {
+            status: newPaymentStatus,
+            paidAmount: remainingPaid,
+            paidDate: remainingPaid > 0 ? payment.paidDate : null,
+            transactionRef: remainingPaid > 0 ? payment.transactionRef : null,
+          },
+        });
+      }
 
       // C. Change the plot from allotted to booked only when the latest PlotStatusHistory entry
       // is the automatic booked-to-allotted entry for this booking and the booking is no longer fully paid.
@@ -3049,7 +3122,18 @@ export class ReceiptsService {
         },
         include: {
           plot: { include: { block: true } },
-          payments: true,
+          payments: {
+            select: {
+              id: true,
+              bookingId: true,
+              feeType: true,
+              installmentNumber: true,
+              dueDate: true,
+              amount: true,
+              paidAmount: true,
+              status: true,
+            },
+          },
         },
       });
     });
@@ -3304,7 +3388,8 @@ export class ReceiptsService {
       }
 
       // 2. Reserve slip number (custom or generated with 3 collision attempts)
-      const formatVersion = Number(process.env.RECEIPT_NUMBER_FORMAT_VERSION || '1');
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('receipt_reservation_lock'))`;
+      const formatVersion = Number(process.env.RECEIPT_NUMBER_FORMAT_VERSION || '2');
       const year = new Date().getFullYear();
       let slipNumber: string | null = null;
       let reservationId: string | null = null;

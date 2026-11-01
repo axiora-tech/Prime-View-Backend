@@ -499,7 +499,18 @@ export class CustomersService {
           bookings: {
             include: {
               plot: true,
-              payments: true,
+              payments: {
+                select: {
+                  id: true,
+                  bookingId: true,
+                  feeType: true,
+                  installmentNumber: true,
+                  dueDate: true,
+                  amount: true,
+                  paidAmount: true,
+                  status: true,
+                },
+              },
               societyDocuments: true,
             },
           },
@@ -1424,6 +1435,7 @@ export class CustomersService {
           paidAmount: { gt: 0 },
           feeType: { in: [FeeType.plot_installment, FeeType.plot_downpayment, FeeType.plot_one_time, FeeType.plot_biannual, FeeType.plot_possession] },
         },
+        select: { id: true },
       });
       if (hasPaidPlotMoney && effectivePrice !== Number(plot.price)) {
         throw new BadRequestException({
@@ -1678,6 +1690,7 @@ export class CustomersService {
           bookingId: booking.id,
           feeType: { in: [FeeType.plot_installment, FeeType.plot_biannual, FeeType.plot_possession] },
         },
+        select: { id: true, feeType: true },
       });
 
       // 2. Update Booking
@@ -1714,6 +1727,15 @@ export class CustomersService {
             feeType: FeeType.plot_one_time,
             status: PaymentStatus.paid,
           },
+          select: {
+            id: true,
+            bookingId: true,
+            feeType: true,
+            dueDate: true,
+            amount: true,
+            paidAmount: true,
+            status: true,
+          },
         });
 
         let fullPay = existingPaidOneTime;
@@ -1724,16 +1746,19 @@ export class CustomersService {
               bookingId: booking.id,
               feeType: FeeType.plot_one_time,
               dueDate: now,
-              paidDate: now,
               amount: effectivePrice,
               paidAmount: effectivePrice,
               status: PaymentStatus.paid,
             },
-          });
-        } else if (!fullPay.paidDate) {
-          fullPay = await tx.paymentRecord.update({
-            where: { id: fullPay.id },
-            data: { paidDate: now },
+            select: {
+              id: true,
+              bookingId: true,
+              feeType: true,
+              dueDate: true,
+              amount: true,
+              paidAmount: true,
+              status: true,
+            },
           });
         }
         paymentRecords.push(fullPay);
@@ -1776,6 +1801,16 @@ export class CustomersService {
 
           const existingPaidDown = await tx.paymentRecord.findFirst({
             where: { bookingId: booking.id, feeType: FeeType.plot_downpayment, status: PaymentStatus.paid },
+            select: {
+              id: true,
+              bookingId: true,
+              feeType: true,
+              dueDate: true,
+              amount: true,
+              paidAmount: true,
+              status: true,
+              installmentNumber: true,
+            },
           });
 
           const billsToCreate: any[] = [];
@@ -1812,6 +1847,16 @@ export class CustomersService {
           // Check if downpayment already exists and is paid
           const existingDown = await tx.paymentRecord.findFirst({
             where: { bookingId: booking.id, feeType: FeeType.plot_downpayment, status: PaymentStatus.paid },
+            select: {
+              id: true,
+              bookingId: true,
+              feeType: true,
+              dueDate: true,
+              amount: true,
+              paidAmount: true,
+              status: true,
+              installmentNumber: true,
+            },
           });
 
           const billsToCreate: any[] = [];
@@ -3361,7 +3406,18 @@ export class CustomersService {
           bookings: {
             include: {
               plot: true,
-              payments: true,
+              payments: {
+                select: {
+                  id: true,
+                  bookingId: true,
+                  feeType: true,
+                  installmentNumber: true,
+                  dueDate: true,
+                  amount: true,
+                  paidAmount: true,
+                  status: true,
+                },
+              },
             },
           },
           receipts: true,
@@ -3517,7 +3573,18 @@ export class CustomersService {
           bookings: {
             include: {
               plot: { include: { block: true } },
-              payments: true,
+              payments: {
+                select: {
+                  id: true,
+                  bookingId: true,
+                  feeType: true,
+                  installmentNumber: true,
+                  dueDate: true,
+                  amount: true,
+                  paidAmount: true,
+                  status: true,
+                },
+              },
             },
           },
         },

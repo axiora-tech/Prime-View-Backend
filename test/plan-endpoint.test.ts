@@ -232,20 +232,13 @@ describe('GET /customers/:customerId/bookings/:bookingId/plan Endpoint Tests', (
     assert.equal(res.booking.payments.length, 3);
   });
 
-  test('7. Controller validates UUID parameters via ParseUUIDPipe', async () => {
-    const pipe = new ParseUUIDPipe();
-    await assert.rejects(
-      async () => {
-        await pipe.transform('invalid-uuid-string', { type: 'param', metatype: String, data: 'customerId' });
-      },
-      (err: any) => {
-        assert.equal(err.status, 400);
-        return true;
-      }
-    );
-
-    const valid = await pipe.transform(customerId, { type: 'param', metatype: String, data: 'customerId' });
-    assert.equal(valid, customerId);
+  test('7. Controller accepts prefixed and standard string IDs (e.g. cust-... and book-...)', async () => {
+    const superAdminSession = { role: 'super_admin' };
+    const controller = new CustomersController(service as any);
+    const res = await controller.getBookingInstallmentPlan(customerId, bookingInBlockA, superAdminSession);
+    assert.ok(res);
+    assert.equal(res.customer.id, customerId);
+    assert.equal(res.booking.id, bookingInBlockA);
   });
 });
 

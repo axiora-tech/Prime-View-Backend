@@ -240,8 +240,8 @@ export class CustomersController {
    */
   @Get(':customerId/bookings/:bookingId/plan')
   async getBookingInstallmentPlan(
-    @Param('customerId', new ParseUUIDPipe()) customerId: string,
-    @Param('bookingId', new ParseUUIDPipe()) bookingId: string,
+    @Param('customerId') customerId: string,
+    @Param('bookingId') bookingId: string,
     @CurrentSession() session: any,
   ) {
     return this.customersService.getBookingInstallmentPlan(customerId, bookingId, session);

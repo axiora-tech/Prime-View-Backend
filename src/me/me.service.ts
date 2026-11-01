@@ -21,7 +21,15 @@ export class MeService {
           bookings: {
             where: { customerId },
             include: {
-              payments: true,
+              payments: {
+                select: {
+                  id: true,
+                  feeType: true,
+                  amount: true,
+                  paidAmount: true,
+                  status: true,
+                },
+              },
             },
           },
         },
@@ -53,6 +61,16 @@ export class MeService {
       return tx.paymentRecord.findMany({
         where: {
           booking: { customerId },
+        },
+        select: {
+          id: true,
+          bookingId: true,
+          feeType: true,
+          installmentNumber: true,
+          dueDate: true,
+          amount: true,
+          paidAmount: true,
+          status: true,
         },
         orderBy: {
           dueDate: 'desc',
