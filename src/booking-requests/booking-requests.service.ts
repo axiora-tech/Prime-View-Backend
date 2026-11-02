@@ -479,6 +479,12 @@ export class BookingRequestsService {
               ],
             },
           },
+          select: {
+            id: true,
+            feeType: true,
+            paidAmount: true,
+            status: true,
+          },
         });
 
         if (existingPayments.length > 0) {

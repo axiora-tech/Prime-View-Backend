@@ -94,6 +94,7 @@ export class StorageService {
       process.env.AWS_SECRET_ACCESS_KEY;
     const r2Endpoint =
       process.env.CLOUDFLARE_R2_ENDPOINT ||
+      process.env.R2_ENDPOINT ||
       (this.r2AccountId ? `https://${this.r2AccountId}.r2.cloudflarestorage.com` : undefined);
 
     if (r2Endpoint && r2AccessKey && r2SecretKey) {
@@ -194,8 +195,8 @@ export class StorageService {
 
     // Determine configured Cloudflare R2 bucket name
     const r2BucketName =
-      (dto.bucket === 'content-cms' && process.env.CLOUDFLARE_R2_BUCKET_NAME)
-        ? process.env.CLOUDFLARE_R2_BUCKET_NAME
+      (dto.bucket === 'content-cms' && (process.env.CLOUDFLARE_R2_BUCKET_NAME || process.env.R2_BUCKET_NAME))
+        ? (process.env.CLOUDFLARE_R2_BUCKET_NAME || process.env.R2_BUCKET_NAME)
         : dto.bucket;
 
     // Determine public delivery base URL (never private S3 API endpoint)
@@ -205,51 +206,17 @@ export class StorageService {
       ''
     ).replace(/\/+$/, '');
 
-    // ── 1. Cloudflare R2 / S3 Direct Presigned PUT / POST ──
-    if (this.s3Client && (dto.bucket === 'public-media' || dto.bucket === 'content-cms')) {
+    // ── 1. Cloudflare R2 Direct Presigned PUT (Exclusively for Event CMS Images) ──
+    if (this.s3Client && dto.bucket === 'content-cms') {
       try {
-        // For content-cms, generate a direct PutObjectCommand signed URL with bound Content-Type
-        if (dto.bucket === 'content-cms') {
-          const putCommand = new PutObjectCommand({
-            Bucket: r2BucketName,
-            Key: key,
-            ContentType: normalizedMime,
-          });
-
-          const uploadUrl = await getSignedUrl(this.s3Client, putCommand, {
-            expiresIn,
-          });
-
-          const fileUrl = publicDeliveryBase
-            ? `${publicDeliveryBase}/${key}`
-            : `${this.supabaseUrl}/storage/v1/object/public/${dto.bucket}/${key}`;
-
-          return {
-            ok: true,
-            uploadUrl,
-            key,
-            bucket: dto.bucket,
-            fileUrl,
-            expiresIn,
-            method: 'PUT',
-            headers: {
-              'Content-Type': normalizedMime,
-            },
-          };
-        }
-
-        // For public-media or legacy POST upload:
-        const presignedPost = await createPresignedPost(this.s3Client, {
+        const putCommand = new PutObjectCommand({
           Bucket: r2BucketName,
           Key: key,
-          Conditions: [
-            ['content-length-range', 1, maxSizeBytes],
-            ['eq', '$Content-Type', normalizedMime],
-          ],
-          Fields: {
-            'Content-Type': normalizedMime,
-          },
-          Expires: expiresIn,
+          ContentType: normalizedMime,
+        });
+
+        const uploadUrl = await getSignedUrl(this.s3Client, putCommand, {
+          expiresIn,
         });
 
         const fileUrl = publicDeliveryBase
@@ -258,13 +225,15 @@ export class StorageService {
 
         return {
           ok: true,
-          uploadUrl: presignedPost.url,
+          uploadUrl,
           key,
           bucket: dto.bucket,
           fileUrl,
           expiresIn,
-          method: 'POST',
-          fields: presignedPost.fields,
+          method: 'PUT',
+          headers: {
+            'Content-Type': normalizedMime,
+          },
         };
       } catch (err: any) {
         this.logger.warn(`S3 presigned upload generation failed, falling back: ${err.message}`);
@@ -360,7 +329,7 @@ export class StorageService {
       };
     }
 
-    // Private buckets (member-documents, receipts) return temporary signed URL
+    // Private buckets (member-documents, receipts, customer-documents) return temporary signed URL
     if (this.supabase) {
       try {
         const { data, error } = await this.supabase.storage
@@ -492,12 +461,10 @@ export class StorageService {
     let bufferToInspect: Buffer | undefined = contentBuffer;
 
     if (!bufferToInspect || bufferToInspect.length === 0) {
-      // Try Cloudflare R2 / S3 first if configured for content-cms or public-media
-      if (this.s3Client && (bucket === 'content-cms' || bucket === 'public-media')) {
+      // Try Cloudflare R2 / S3 exclusively for content-cms (Event CMS images)
+      if (this.s3Client && bucket === 'content-cms') {
         const r2Bucket =
-          (bucket === 'content-cms' && process.env.CLOUDFLARE_R2_BUCKET_NAME)
-            ? process.env.CLOUDFLARE_R2_BUCKET_NAME
-            : bucket;
+          process.env.CLOUDFLARE_R2_BUCKET_NAME || process.env.R2_BUCKET_NAME || bucket;
 
         try {
           const head = await this.s3Client.send(
@@ -661,17 +628,20 @@ export class StorageService {
         objectPath = objectPath.substring(1);
       }
 
-      if (this.supabase) {
-        await this.supabase.storage.from(bucket).remove([objectPath]);
-        return true;
-      }
-      if (this.s3Client) {
+      if (bucket === 'content-cms' && this.s3Client) {
+        const r2Bucket =
+          process.env.CLOUDFLARE_R2_BUCKET_NAME || process.env.R2_BUCKET_NAME || bucket;
         await this.s3Client.send(
           new DeleteObjectCommand({
-            Bucket: bucket,
+            Bucket: r2Bucket,
             Key: objectPath,
-          })
+          }),
         );
+        return true;
+      }
+
+      if (this.supabase) {
+        await this.supabase.storage.from(bucket).remove([objectPath]);
         return true;
       }
     } catch (err: any) {

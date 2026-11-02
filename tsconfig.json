@@ -1,24 +1,37 @@
 {
-  "compilerOptions": {
-    "module": "commonjs",
-    "types": ["node"],
-    "declaration": true,
-    "removeComments": true,
-    "emitDecoratorMetadata": true,
-    "experimentalDecorators": true,
-    "allowSyntheticDefaultImports": true,
-    "target": "es2021",
-    "sourceMap": true,
-    "outDir": "./dist",
-    "baseUrl": "./",
-    "incremental": true,
-    "skipLibCheck": true,
-    "strictNullChecks": false,
-    "noImplicitAny": false,
-    "strictBindCallApply": false,
-    "forceConsistentCasingInFileNames": false,
-    "noFallthroughCasesInSwitch": false
-  },
-  "include": ["src/**/*", "*.ts", "scripts/**/*", "test/**/*"],
-  "exclude": ["node_modules", "dist", "prisma"]
+    "compilerOptions":  {
+                            "module":  "commonjs",
+                            "types":  [
+                                          "node"
+                                      ],
+                            "declaration":  true,
+                            "removeComments":  true,
+                            "emitDecoratorMetadata":  true,
+                            "experimentalDecorators":  true,
+                            "allowSyntheticDefaultImports":  true,
+                            "target":  "es2021",
+                            "sourceMap":  true,
+                            "outDir":  "./dist",
+                            "baseUrl":  "./",
+                            "incremental":  true,
+                            "skipLibCheck":  true,
+                            "strictNullChecks":  false,
+                            "noImplicitAny":  false,
+                            "strictBindCallApply":  false,
+                            "forceConsistentCasingInFileNames":  false,
+                            "noFallthroughCasesInSwitch":  false,
+                            "moduleResolution":  "node"
+                        },
+    "include":  [
+                    "src/**/*",
+                    "*.ts",
+                    "scripts/**/*",
+                    "test/**/*",
+                    "scratch/**/*"
+                ],
+    "exclude":  [
+                    "node_modules",
+                    "dist",
+                    "prisma"
+                ]
 }

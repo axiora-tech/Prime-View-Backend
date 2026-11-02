@@ -10,6 +10,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { CustomersService } from './customers.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -231,5 +232,18 @@ export class CustomersController {
     @CurrentSession() session: any,
   ) {
     return this.customersService.setPaymentPlanForHeldPlot(id, plotId, dto, session);
+  }
+
+  /**
+   * GET /customers/:customerId/bookings/:bookingId/plan
+   * Fetch focused installment plan print model with strict block scoping and minimal selected columns.
+   */
+  @Get(':customerId/bookings/:bookingId/plan')
+  async getBookingInstallmentPlan(
+    @Param('customerId') customerId: string,
+    @Param('bookingId') bookingId: string,
+    @CurrentSession() session: any,
+  ) {
+    return this.customersService.getBookingInstallmentPlan(customerId, bookingId, session);
   }
 }
