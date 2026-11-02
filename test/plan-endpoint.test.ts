@@ -142,7 +142,6 @@ describe('GET /customers/:customerId/bookings/:bookingId/plan Endpoint Tests', (
   const service = new CustomersService(
     mockPrisma,
     {} as any, // RealtimeService
-    {} as any, // StorageService
   );
 
   test('1. Super Admin can view booking plan across any block', async () => {

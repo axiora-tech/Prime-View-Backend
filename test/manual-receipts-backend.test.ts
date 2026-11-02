@@ -150,6 +150,10 @@ describe('Manual Receipts Backend Test Suite', () => {
             return true;
           },
         },
+        $executeRaw: async () => 1,
+        $executeRawUnsafe: async () => 1,
+        $queryRaw: async () => [],
+        $queryRawUnsafe: async () => [],
       };
       return await fn(tx);
     },
@@ -521,3 +525,4 @@ describe('Manual Receipts Backend Test Suite', () => {
     assert.ok(listSearch.data.some((r: any) => r.memberName.includes('Kokab')));
   });
 });
+

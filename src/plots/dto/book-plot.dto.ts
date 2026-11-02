@@ -72,7 +72,7 @@ export class InstallmentPlanDto {
   @IsOptional()
   @Type(() => Number)
   @IsNumber()
-  @Min(10, { message: 'Down payment must be at least 10%.' })
+  @Min(0, { message: 'Down payment percentage cannot be negative.' })
   @Max(92, { message: 'Down payment cannot exceed 92%.' })
   downPaymentPercent?: number;
 

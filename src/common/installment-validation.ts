@@ -39,12 +39,6 @@ export function validateInstallmentParams(options: ValidateInstallmentOptions): 
     });
   }
 
-  if (downPaymentPercent < 10) {
-    throw new BadRequestException({
-      error: 'DOWN_PAYMENT_BELOW_MINIMUM',
-      message: 'Down payment must be at least 10%.',
-    });
-  }
 
   if (
     typeof biannualPercent !== 'number' ||
@@ -120,4 +114,5 @@ export function assertAuthorizedForCustomPercentages(
     });
   }
 }
+
 

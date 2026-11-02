@@ -10,6 +10,9 @@ export class AuthService {
   private readonly ACCOUNT_BURST_WINDOW_MS = 30 * 1000; // 30s sliding window
   private readonly ACCOUNT_BURST_MAX = 5; // max 5 rapid attempts per account
 
+  // Precomputed valid bcrypt hash used strictly to equalize response latency on invalid username attempts
+  private static readonly DUMMY_BCRYPT_HASH = '$2b$10$wE1.e0Riqv1Lh2W6O4Rk/O6N9nJ1mE5sF5W5W5W5W5W5W5W5W5W5W';
+
   private readonly accountBurstMap = new Map<string, number[]>();
 
   constructor(
@@ -97,12 +100,15 @@ export class AuthService {
 
     this.checkAccountBurst(`admin:${username.toLowerCase().trim()}`);
 
-    const user = await this.prisma.adminUser.findUnique({
-      where: { username },
+    const normalizedUsername = username.trim();
+    const user = await this.prisma.adminUser.findFirst({
+      where: { username: { equals: normalizedUsername, mode: 'insensitive' } },
       include: { assignments: true },
     });
 
     if (!user) {
+      // Execute dummy bcrypt comparison to neutralize username enumeration timing attacks
+      await bcrypt.compare(pass, AuthService.DUMMY_BCRYPT_HASH);
       throw new UnauthorizedException('Invalid credentials.');
     }
 
