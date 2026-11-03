@@ -27,15 +27,12 @@ export class PermissionScopeGuard implements CanActivate {
       return false; // Should be handled by JwtAuthGuard first
     }
 
-    // Member sessions don't have permissions/assignedBlocks, they are identity-scoped in controllers
+    // Member accounts can NEVER access administrative endpoints protected by PermissionScopeGuard
     if (session.role === 'customer') {
-      if (requiredPermission) {
-        throw new ForbiddenException({
-          reason: 'PERMISSION_DENIED',
-          message: 'Society member accounts cannot access administrative endpoints.',
-        });
-      }
-      return true;
+      throw new ForbiddenException({
+        reason: 'PERMISSION_DENIED',
+        message: 'Society member accounts cannot access administrative endpoints.',
+      });
     }
 
     if (requiredPermission && session.role !== 'super_admin') {

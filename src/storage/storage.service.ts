@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException, ForbiddenException, Logger } from '@nestjs/common';
+import { Injectable, BadRequestException, ForbiddenException, UnauthorizedException, NotFoundException, Logger } from '@nestjs/common';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { S3Client, PutObjectCommand, DeleteObjectCommand, HeadObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -298,7 +298,209 @@ export class StorageService {
   /**
    * Generates a signed view URL for retrieving documents (Doc 10 §6)
    */
-  async generateSignedViewUrl(dto: SignedViewUrlDto): Promise<{
+  /**
+   * Verifies that the requesting session is authorized to view the requested private storage object.
+   * Prevents IDOR/BOLA attacks by validating database ownership and administrative permissions.
+   */
+  private async verifyDocumentAccessAuthorization(bucket: string, key: string, session: any): Promise<void> {
+    if (session?.isInternalService === true) {
+      return;
+    }
+
+    const cleanKey = key.trim();
+
+    if (bucket === 'customer-documents') {
+      const doc = await this.prisma.customerDocument.findFirst({
+        where: {
+          OR: [
+            { fileUrl: cleanKey },
+            { fileUrl: { contains: cleanKey } },
+          ],
+        },
+        include: {
+          customer: {
+            include: {
+              bookings: {
+                where: { status: { notIn: ['cancelled', 'released', 'void'] } },
+                select: { plot: { select: { blockId: true } } },
+              },
+            },
+          },
+        },
+      });
+
+      if (!doc) {
+        throw new NotFoundException({
+          error: 'DOCUMENT_NOT_FOUND',
+          message: 'Requested document was not found or access is not authorized.',
+        });
+      }
+
+      if (session.role === 'customer') {
+        if (doc.customerId !== session.customerId) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN',
+            message: 'You can only view your own customer documents.',
+          });
+        }
+        return;
+      }
+
+      if (session.role === 'super_admin') {
+        return;
+      }
+
+      if (session.role === 'sub_admin') {
+        const hasPerm = Boolean(
+          session.permissions?.can_view_customers ||
+          session.permissions?.can_create_customer
+        );
+        if (!hasPerm) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN',
+            message: 'Insufficient administrative permissions to view customer documents.',
+          });
+        }
+
+        if (Array.isArray(session.assignedBlocks) && session.assignedBlocks.length > 0) {
+          const customerBlockIds = doc.customer?.bookings?.map((b: any) => b.plot?.blockId).filter(Boolean) || [];
+          if (customerBlockIds.length > 0) {
+            const isInAssignedBlock = customerBlockIds.some((bId: string) => session.assignedBlocks.includes(bId));
+            if (!isInAssignedBlock) {
+              throw new ForbiddenException({
+                error: 'FORBIDDEN',
+                message: 'Document belongs to a customer outside your assigned blocks.',
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Access denied to customer documents.',
+      });
+    }
+
+    if (bucket === 'receipts') {
+      const receipt = await this.prisma.receiptSubmission.findFirst({
+        where: {
+          OR: [
+            { receiptFileUrl: cleanKey },
+            { receiptFileUrl: { contains: cleanKey } },
+          ],
+        },
+      });
+
+      if (!receipt) {
+        throw new NotFoundException({
+          error: 'RECEIPT_NOT_FOUND',
+          message: 'Requested receipt was not found or access is not authorized.',
+        });
+      }
+
+      if (session.role === 'customer') {
+        if (receipt.customerId !== session.customerId) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN',
+            message: 'You can only view your own receipts.',
+          });
+        }
+        return;
+      }
+
+      if (session.role === 'super_admin') {
+        return;
+      }
+
+      if (session.role === 'sub_admin') {
+        const hasPerm = Boolean(
+          session.permissions?.can_verify_receipts ||
+          session.permissions?.can_view_customers
+        );
+        if (!hasPerm) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN',
+            message: 'Insufficient permissions to view receipt documents.',
+          });
+        }
+
+        if (Array.isArray(session.assignedBlocks) && session.assignedBlocks.length > 0 && receipt.bookingId) {
+          const booking = await this.prisma.booking.findUnique({
+            where: { id: receipt.bookingId },
+            select: { plot: { select: { blockId: true } } },
+          });
+          if (booking?.plot?.blockId && !session.assignedBlocks.includes(booking.plot.blockId)) {
+            throw new ForbiddenException({
+              error: 'FORBIDDEN',
+              message: 'Receipt belongs to a plot outside your assigned blocks.',
+            });
+          }
+        }
+        return;
+      }
+
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Access denied to receipt files.',
+      });
+    }
+
+    if (bucket === 'member-documents') {
+      const societyDoc = await this.prisma.societyDocument.findFirst({
+        where: {
+          OR: [
+            { fileUrl: cleanKey },
+            { fileUrl: { contains: cleanKey } },
+          ],
+        },
+      });
+
+      if (societyDoc) {
+        if (session.role === 'customer') {
+          if (societyDoc.customerId !== session.customerId) {
+            throw new ForbiddenException({
+              error: 'FORBIDDEN',
+              message: 'You can only view your own member documents.',
+            });
+          }
+        }
+        return;
+      }
+
+      const custDoc = await this.prisma.customerDocument.findFirst({
+        where: {
+          OR: [
+            { fileUrl: cleanKey },
+            { fileUrl: { contains: cleanKey } },
+          ],
+        },
+      });
+
+      if (custDoc) {
+        if (session.role === 'customer' && custDoc.customerId !== session.customerId) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN',
+            message: 'You can only view your own member documents.',
+          });
+        }
+        return;
+      }
+
+      throw new NotFoundException({
+        error: 'DOCUMENT_NOT_FOUND',
+        message: 'Requested member document was not found or access is not authorized.',
+      });
+    }
+
+    throw new BadRequestException('INVALID_BUCKET');
+  }
+
+  async generateSignedViewUrl(
+    dto: SignedViewUrlDto,
+    session?: any,
+  ): Promise<{
     ok: boolean;
     viewUrl: string;
     bucket: string;
@@ -328,6 +530,13 @@ export class StorageService {
         expiresIn,
       };
     }
+
+    // Private buckets require authenticated session and strict ownership/permission verification
+    if (!session) {
+      throw new UnauthorizedException('Authentication required to access private documents.');
+    }
+
+    await this.verifyDocumentAccessAuthorization(dto.bucket, dto.key, session);
 
     // Private buckets (member-documents, receipts, customer-documents) return temporary signed URL
     if (this.supabase) {

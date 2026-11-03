@@ -1275,7 +1275,7 @@ export class ReceiptsService {
         const signed = await this.storageService.generateSignedViewUrl({
           bucket: 'receipts',
           key: cleanKey,
-        });
+        }, session);
         if (signed?.viewUrl) {
           viewUrl = signed.viewUrl;
         }

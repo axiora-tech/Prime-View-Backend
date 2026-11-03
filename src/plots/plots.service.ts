@@ -800,12 +800,12 @@ export class PlotsService {
       // 2. Resolve Customer inside tx (only reached if plot is valid, in-scope, and bookable)
       let customer: any = null;
       if (dto.customerId) {
-        customer = await this.prisma.customer.findUnique({ where: { id: dto.customerId } });
+        customer = await tx.customer.findUnique({ where: { id: dto.customerId } });
         if (!customer) {
           throw new NotFoundException({ error: 'CUSTOMER_NOT_FOUND', message: 'Specified customer not found' });
         }
         if (dto.customer?.city) {
-          customer = await this.prisma.customer.update({
+          customer = await tx.customer.update({
             where: { id: customer.id },
             data: {
               city: dto.customer.city.trim(),
@@ -1507,25 +1507,6 @@ export class PlotsService {
             }
           }
 
-          await tx.auditEntry.updateMany({
-            where: {
-              action: 'PLOT_BOOKED',
-              OR: [
-                { entityId: booking.id },
-                { newValue: { path: ['bookingId'], equals: booking.id } },
-              ],
-            },
-            data: {
-              newValue: {
-                plotId: plot.id,
-                customerId: booking.customerId,
-                bookingId: booking.id,
-                paymentType: booking.paymentType,
-                salePrice: newPrice,
-                plotNumber: plot.plotNumber,
-              },
-            },
-          });
         }
       }
 

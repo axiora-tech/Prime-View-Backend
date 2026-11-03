@@ -25,7 +25,9 @@ if (fs.existsSync(envPath)) {
 
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { ValidationPipe, Logger } from '@nestjs/common';
+import { ValidationPipe, Logger, BadRequestException } from '@nestjs/common';
+import { ValidationError } from 'class-validator';
+import { correlationMiddleware } from './common/middleware/correlation.middleware';
 import { AppModule } from './app.module';
 import { TypedErrorFilter } from './common/filters/typed-error.filter';
 import { parseTrustProxyHops } from './common/proxy/proxy-trust.config';
@@ -49,6 +51,11 @@ async function bootstrap() {
     if (!jwtSecret || knownPlaceholders.includes(jwtSecret.toLowerCase()) || jwtSecret.length < 32) {
       throw new Error(
         '[FATAL SECURITY ERROR] Production refuses to boot: JWT_SECRET is missing, insecure, or a known placeholder.',
+      );
+    }
+    if (process.env.ENABLE_DB_RLS_ROLE_SWITCH !== 'true') {
+      throw new Error(
+        '[FATAL SECURITY ERROR] Production refuses to boot: ENABLE_DB_RLS_ROLE_SWITCH must be set to "true" in production to enforce database Row-Level Security.',
       );
     }
   }
@@ -97,11 +104,13 @@ async function bootstrap() {
       }
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Origin', 'X-Requested-With', 'Idempotency-Key'],
-    exposedHeaders: ['Server-Timing'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Origin', 'X-Requested-With', 'Idempotency-Key', 'X-Correlation-ID', 'X-Request-ID'],
+    exposedHeaders: ['Server-Timing', 'X-Correlation-ID'],
     credentials: true,
     optionsSuccessStatus: 204,
   });
+
+  app.use(correlationMiddleware);
 
   // Global Security Headers & HSTS on API
   app.use((req: any, res: any, next: any) => {
@@ -119,6 +128,27 @@ async function bootstrap() {
       whitelist: true,
       transform: true,
       forbidUnknownValues: false,
+      exceptionFactory: (errors: ValidationError[]) => {
+        const fieldErrors: Record<string, string> = {};
+        function extractErrors(errs: ValidationError[], prefix = '') {
+          for (const err of errs) {
+            const field = prefix ? `${prefix}.${err.property}` : err.property;
+            if (err.constraints) {
+              const firstConstraintKey = Object.keys(err.constraints)[0];
+              fieldErrors[field] = err.constraints[firstConstraintKey];
+            }
+            if (err.children && err.children.length > 0) {
+              extractErrors(err.children, field);
+            }
+          }
+        }
+        extractErrors(errors);
+        return new BadRequestException({
+          error: 'VALIDATION_FAILED',
+          message: 'Please correct the highlighted fields.',
+          fieldErrors,
+        });
+      },
     }),
   );
 

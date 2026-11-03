@@ -865,41 +865,43 @@ export class AdminService {
       throw new UnauthorizedException('Invalid session');
     }
 
-    const admin = await this.prisma.adminUser.findUnique({
-      where: { id: adminId },
-    });
-
-    if (!admin) {
-      throw new NotFoundException('Administrator account not found');
-    }
-
-    const isValid = await bcrypt.compare(dto.oldPassword, admin.passwordHash);
-    if (!isValid) {
-      throw new BadRequestException({
-        error: 'INVALID_CURRENT_PASSWORD',
-        message: 'Current password does not match.',
+    return await this.prisma.withScopedSession(session, async (tx) => {
+      const admin = await tx.adminUser.findUnique({
+        where: { id: adminId },
       });
-    }
 
-    const passwordHash = await bcrypt.hash(dto.newPassword.trim(), 10);
+      if (!admin) {
+        throw new NotFoundException('Administrator account not found');
+      }
 
-    await this.prisma.adminUser.update({
-      where: { id: adminId },
-      data: { passwordHash, failedLoginAttempts: 0, lockedUntil: null },
+      const isValid = await bcrypt.compare(dto.oldPassword, admin.passwordHash);
+      if (!isValid) {
+        throw new BadRequestException({
+          error: 'INVALID_CURRENT_PASSWORD',
+          message: 'Current password does not match.',
+        });
+      }
+
+      const passwordHash = await bcrypt.hash(dto.newPassword.trim(), 10);
+
+      await tx.adminUser.update({
+        where: { id: adminId },
+        data: { passwordHash, failedLoginAttempts: 0, lockedUntil: null },
+      });
+
+      await tx.auditEntry.create({
+        data: {
+          actorId: admin.id,
+          actorName: admin.fullName,
+          actorRole: admin.role,
+          action: 'ADMIN_PASSWORD_CHANGED',
+          entityType: 'admin_user',
+          entityId: admin.id,
+          details: `Password changed by administrator ${admin.fullName} (${admin.username})`,
+        },
+      });
+
+      return { ok: true, message: 'Password changed successfully.' };
     });
-
-    await this.prisma.auditEntry.create({
-      data: {
-        actorId: admin.id,
-        actorName: admin.fullName,
-        actorRole: admin.role,
-        action: 'ADMIN_PASSWORD_CHANGED',
-        entityType: 'admin_user',
-        entityId: admin.id,
-        details: `Password changed by administrator ${admin.fullName} (${admin.username})`,
-      },
-    });
-
-    return { ok: true, message: 'Password changed successfully.' };
   }
 }
