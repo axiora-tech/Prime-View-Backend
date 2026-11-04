@@ -216,9 +216,9 @@ export class CustomersService {
   }
 
   async findAll(session: any, query: { page: number, pageSize: number, search?: string, status?: string }) {
-    let whereClause: any = {};
+    const andConditions: any[] = [];
     if (session.role !== 'super_admin') {
-      whereClause = {
+      andConditions.push({
         bookings: {
           some: {
             plot: {
@@ -226,43 +226,51 @@ export class CustomersService {
             },
           },
         },
-      };
+      });
     }
 
     if (query.status && query.status !== 'all') {
       switch (query.status.toLowerCase()) {
         case 'needs_registration':
-          whereClause.registrationStatus = 'minimal';
+          andConditions.push({ registrationStatus: 'minimal' });
           break;
         case 'active':
-          whereClause.accountStatus = 'active';
-          whereClause.registrationStatus = 'complete';
+          andConditions.push({
+            accountStatus: 'active',
+            registrationStatus: 'complete',
+          });
           break;
         case 'suspended':
-          whereClause.accountStatus = 'suspended';
+          andConditions.push({ accountStatus: 'suspended' });
           break;
         case 'strikes':
-          whereClause.OR = [
-            { strikeCount: { gt: 0 } },
-            { strikes: { some: {} } },
-          ];
+          andConditions.push({
+            OR: [
+              { strikeCount: { gt: 0 } },
+              { strikes: { some: {} } },
+            ],
+          });
           break;
       }
     }
 
     if (query.search) {
       const s = query.search;
-      whereClause.OR = [
-        { id: s },
-        { fullName: { contains: s, mode: 'insensitive' } },
-        { membershipNo: { contains: s, mode: 'insensitive' } },
-        { cnic: { contains: s, mode: 'insensitive' } },
-        { phone: { contains: s, mode: 'insensitive' } },
-        { email: { contains: s, mode: 'insensitive' } },
-        { bookings: { some: { plot: { plotNumber: { contains: s, mode: 'insensitive' } } } } },
-        { bookings: { some: { plot: { blockId: { contains: s, mode: 'insensitive' } } } } }
-      ];
+      andConditions.push({
+        OR: [
+          { id: s },
+          { fullName: { contains: s, mode: 'insensitive' } },
+          { membershipNo: { contains: s, mode: 'insensitive' } },
+          { cnic: { contains: s, mode: 'insensitive' } },
+          { phone: { contains: s, mode: 'insensitive' } },
+          { email: { contains: s, mode: 'insensitive' } },
+          { bookings: { some: { plot: { plotNumber: { contains: s, mode: 'insensitive' } } } } },
+          { bookings: { some: { plot: { blockId: { contains: s, mode: 'insensitive' } } } } },
+        ],
+      });
     }
+
+    const whereClause: any = andConditions.length > 0 ? { AND: andConditions } : {};
 
     const { page, pageSize } = query;
     const skip = (page - 1) * pageSize;

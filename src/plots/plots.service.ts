@@ -52,38 +52,8 @@ export class PlotsService {
         where: whereClause,
         take: search ? 20 : undefined,
         include: {
-          reservations: {
-            select: {
-              id: true,
-              plotId: true,
-              customerId: true,
-              status: true,
-              validUntil: true,
-              tokenFee: true,
-              createdAt: true,
-            },
-          },
-          bookings: {
-            select: {
-              id: true,
-              plotId: true,
-              customerId: true,
-              paymentType: true,
-              status: true,
-              bookingDate: true,
-            },
-          },
           currentOwner: {
             select: {
-              id: true,
-              fullName: true,
-              phone: true,
-              email: true,
-              cnic: true,
-              city: true,
-              mailingAddress: true,
-              membershipNo: true,
-              registrationStatus: true,
               accountStatus: true,
             },
           },

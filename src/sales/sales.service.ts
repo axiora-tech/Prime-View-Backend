@@ -173,8 +173,8 @@ export class SalesService {
 
         const whereClause = Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`;
 
-        // ── Common CTE: latest active booking per plot ──
-        const cteSql = Prisma.sql`
+        // ── Consolidated CTE & Aggregation: single roundtrip for KPIs, top closer, categories, and rows ──
+        const consolidatedSql = Prisma.sql`
           WITH ranked_bookings AS (
             SELECT
               b."id",
@@ -207,91 +207,98 @@ export class SalesService {
           ),
           latest_sales AS (
             SELECT * FROM ranked_bookings WHERE rn = 1
-          )
-        `;
-
-        // ── Step 2: KPIs from the CTE (count, revenue, today stats) ──
-        const kpiRows = await tx.$queryRaw<Array<{
-          totalPlotsSold: bigint;
-          totalRevenuePkr: number | null;
-          todayPlotsSold: bigint;
-          todayRevenuePkr: number | null;
-        }>>`
-          ${cteSql}
-          SELECT
-            COUNT(*)::bigint AS "totalPlotsSold",
-            COALESCE(SUM(sale_price), 0)::float AS "totalRevenuePkr",
-            COUNT(*) FILTER (WHERE "bookingDate" >= ${startOfToday} AND "bookingDate" < ${startOfTomorrow})::bigint AS "todayPlotsSold",
-            COALESCE(SUM(sale_price) FILTER (WHERE "bookingDate" >= ${startOfToday} AND "bookingDate" < ${startOfTomorrow}), 0)::float AS "todayRevenuePkr"
-          FROM latest_sales
-        `;
-
-        const kpiRow = kpiRows[0];
-        const totalPlotsSold = Number(kpiRow?.totalPlotsSold ?? 0);
-        const totalRevenuePkr = Number(kpiRow?.totalRevenuePkr ?? 0);
-        const todayPlotsSold = Number(kpiRow?.todayPlotsSold ?? 0);
-        const todayRevenuePkr = Number(kpiRow?.todayRevenuePkr ?? 0);
-
-        if (totalPlotsSold === 0) {
-          return this.emptyResult();
-        }
-
-        // ── Step 6: Top closer + category breakdown (aggregate over ALL filtered rows) ──
-        const [topCloserRows, categoryRows] = await Promise.all([
-          tx.$queryRaw<Array<{
-            createdByAdminId: string;
-            cnt: bigint;
-            rev: number | null;
-          }>>`
-            ${cteSql}
+          ),
+          kpi_summary AS (
+            SELECT
+              COUNT(*)::bigint AS "totalPlotsSold",
+              COALESCE(SUM(sale_price), 0)::float AS "totalRevenuePkr",
+              COUNT(*) FILTER (WHERE "bookingDate" >= ${startOfToday} AND "bookingDate" < ${startOfTomorrow})::bigint AS "todayPlotsSold",
+              COALESCE(SUM(sale_price) FILTER (WHERE "bookingDate" >= ${startOfToday} AND "bookingDate" < ${startOfTomorrow}), 0)::float AS "todayRevenuePkr"
+            FROM latest_sales
+          ),
+          top_closer AS (
             SELECT "createdByAdminId", COUNT(*)::bigint AS cnt, COALESCE(SUM(sale_price), 0)::float AS rev
             FROM latest_sales
             GROUP BY "createdByAdminId"
             ORDER BY cnt DESC, rev DESC
             LIMIT 1
-          `,
-          tx.$queryRaw<Array<{
-            category: string;
-            cnt: bigint;
-            rev: number | null;
-          }>>`
-            ${cteSql}
-            SELECT "category"::text, COUNT(*)::bigint AS cnt, COALESCE(SUM(sale_price), 0)::float AS rev
+          ),
+          category_summary AS (
+            SELECT "category"::text AS "category", COUNT(*)::bigint AS cnt, COALESCE(SUM(sale_price), 0)::float AS rev
             FROM latest_sales
             GROUP BY "category"
-          `,
-        ]);
-
-        // ── Step 3: Paginated rows from the CTE ──
-        const rows = await tx.$queryRaw<Array<{
-          id: string;
-          bookingDate: Date;
-          plotId: string;
-          paymentType: string;
-          installmentPlan: any;
-          createdByAdminId: string;
-          plotNumber: string;
-          blockId: string;
-          blockName: string;
-          category: string;
-          size: string;
-          price: number;
-          cid: string;
-          customerName: string;
-          membershipNo: string | null;
-          registrationStatus: string;
-          sale_price: number;
-        }>>`
-          ${cteSql}
+          ),
+          paged_rows AS (
+            SELECT
+              "id", "bookingDate", "plotId", "paymentType", "installmentPlan",
+              "createdByAdminId", "plotNumber", "blockId", "blockName",
+              "category", "size", "price"::float, "cid", "customerName",
+              "membershipNo", "registrationStatus", sale_price::float
+            FROM latest_sales
+            ORDER BY "bookingDate" DESC
+            LIMIT ${pageSize} OFFSET ${offset}
+          )
           SELECT
-            "id", "bookingDate", "plotId", "paymentType", "installmentPlan",
-            "createdByAdminId", "plotNumber", "blockId", "blockName",
-            "category", "size", "price"::float, "cid", "customerName",
-            "membershipNo", "registrationStatus", sale_price::float
-          FROM latest_sales
-          ORDER BY "bookingDate" DESC
-          LIMIT ${pageSize} OFFSET ${offset}
+            (SELECT row_to_json(k) FROM kpi_summary k) AS kpis,
+            (SELECT row_to_json(tc) FROM top_closer tc) AS top_closer,
+            (SELECT COALESCE(json_agg(cs), '[]'::json) FROM category_summary cs) AS categories,
+            (SELECT COALESCE(json_agg(pr), '[]'::json) FROM paged_rows pr) AS rows
         `;
+
+        const queryResult = await tx.$queryRaw<Array<{
+          kpis: {
+            totalPlotsSold: number | string | bigint;
+            totalRevenuePkr: number | string | null;
+            todayPlotsSold: number | string | bigint;
+            todayRevenuePkr: number | string | null;
+          } | null;
+          top_closer: {
+            createdByAdminId: string;
+            cnt: number | string | bigint;
+            rev: number | string | null;
+          } | null;
+          categories: Array<{
+            category: string;
+            cnt: number | string | bigint;
+            rev: number | string | null;
+          }> | null;
+          rows: Array<{
+            id: string;
+            bookingDate: string | Date;
+            plotId: string;
+            paymentType: string;
+            installmentPlan: any;
+            createdByAdminId: string;
+            plotNumber: string;
+            blockId: string;
+            blockName: string;
+            category: string;
+            size: string;
+            price: number;
+            cid: string;
+            customerName: string;
+            membershipNo: string | null;
+            registrationStatus: string;
+            sale_price: number;
+          }> | null;
+        }>>`
+          ${consolidatedSql}
+        `;
+
+        const resRow = queryResult[0];
+        const kpisData = resRow?.kpis;
+        const totalPlotsSold = Number(kpisData?.totalPlotsSold ?? 0);
+        const totalRevenuePkr = Number(kpisData?.totalRevenuePkr ?? 0);
+        const todayPlotsSold = Number(kpisData?.todayPlotsSold ?? 0);
+        const todayRevenuePkr = Number(kpisData?.todayRevenuePkr ?? 0);
+
+        if (totalPlotsSold === 0) {
+          return this.emptyResult();
+        }
+
+        const topCloserRows = resRow?.top_closer ? [resRow.top_closer] : [];
+        const categoryRows = resRow?.categories || [];
+        const rows = resRow?.rows || [];
 
         // ── Step 4: Load admin names for the current page only ──
         const uniqueAdminIds = [...new Set(rows.map(r => r.createdByAdminId).filter(Boolean))];

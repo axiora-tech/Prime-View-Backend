@@ -376,8 +376,5 @@ END $$;
 -- Plot block lookup for sub-admin scoping (leading with blockId)
 CREATE INDEX IF NOT EXISTS "idx_plot_block_id_status" ON "Plot" ("blockId", "status");
 
--- Block assignment fast composite lookup
-CREATE INDEX IF NOT EXISTS "idx_block_assignment_subadmin_block" ON "BlockAssignment" ("subAdminId", "blockId");
-
 -- PaymentRecord unpaid cleanup / calculation index
 CREATE INDEX IF NOT EXISTS "idx_payment_record_unpaid_cleanup" ON "PaymentRecord" ("bookingId", "status", "paidAmount");

@@ -860,34 +860,55 @@ export class AdminService {
    * Administrator self-service password update.
    */
   async changeOwnPassword(dto: ChangeAdminPasswordDto, session: any) {
-    const adminId = session.adminId;
+    const adminId = session?.adminId;
     if (!adminId) {
       throw new UnauthorizedException('Invalid session');
     }
 
-    return await this.prisma.withScopedSession(session, async (tx) => {
-      const admin = await tx.adminUser.findUnique({
+    // Step B: Read administrator record in a short scoped session
+    const admin = await this.prisma.withScopedSession(session, async (tx) => {
+      return tx.adminUser.findUnique({
         where: { id: adminId },
       });
+    });
 
-      if (!admin) {
-        throw new NotFoundException('Administrator account not found');
-      }
+    if (!admin) {
+      throw new NotFoundException('Administrator account not found');
+    }
 
-      const isValid = await bcrypt.compare(dto.oldPassword, admin.passwordHash);
-      if (!isValid) {
-        throw new BadRequestException({
-          error: 'INVALID_CURRENT_PASSWORD',
-          message: 'Current password does not match.',
+    const originalHash = admin.passwordHash;
+
+    // Step C: Perform CPU-bound bcrypt operations OUTSIDE database transactions
+    const isValid = await bcrypt.compare(dto.oldPassword, originalHash);
+    if (!isValid) {
+      throw new BadRequestException({
+        error: 'INVALID_CURRENT_PASSWORD',
+        message: 'Current password does not match.',
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(dto.newPassword.trim(), 10);
+
+    // Step D & E: Atomic conditional update (OCC) and audit entry in a single scoped transaction
+    return await this.prisma.withScopedSession(session, async (tx) => {
+      const updateResult = await tx.adminUser.updateMany({
+        where: {
+          id: adminId,
+          passwordHash: originalHash,
+        },
+        data: {
+          passwordHash,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+        },
+      });
+
+      if (updateResult.count === 0) {
+        throw new ConflictException({
+          error: 'CONCURRENT_PASSWORD_CHANGE',
+          message: 'Password was updated by another request. Please try again.',
         });
       }
-
-      const passwordHash = await bcrypt.hash(dto.newPassword.trim(), 10);
-
-      await tx.adminUser.update({
-        where: { id: adminId },
-        data: { passwordHash, failedLoginAttempts: 0, lockedUntil: null },
-      });
 
       await tx.auditEntry.create({
         data: {

@@ -13,6 +13,12 @@ export interface SweepStatus {
   intervalMs: number;
 }
 
+interface PendingSweepBroadcast {
+  channel: string;
+  event: string;
+  payload: any;
+}
+
 @Injectable()
 export class SweepService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(SweepService.name);
@@ -76,6 +82,7 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
     let clearedPlotLocks = 0;
     let clearedContentLocks = 0;
     let expiredReservations = 0;
+    const pendingBroadcasts: PendingSweepBroadcast[] = [];
 
     // P2-02 & P2-03: Documented SYSTEM session used exclusively by daemon worker (source: 'sweep' required)
     const SYSTEM_SWEEP_SESSION = { role: 'system_sweep', adminId: 'sweep', source: 'sweep' };
@@ -134,21 +141,29 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
             },
           });
 
-          // Dispatched Realtime Broadcast
-          await this.realtime.broadcast('plots', 'PLOT_UNLOCKED', {
-            plotId: plot.id,
-            blockId: plot.blockId,
-            plotNumber: plot.plotNumber,
-            reason: 'LOCK_EXPIRED',
-            unlockedAt: now.toISOString(),
+          // Queue Realtime Broadcasts (dispatched post-commit)
+          pendingBroadcasts.push({
+            channel: 'plots',
+            event: 'PLOT_UNLOCKED',
+            payload: {
+              plotId: plot.id,
+              blockId: plot.blockId,
+              plotNumber: plot.plotNumber,
+              reason: 'LOCK_EXPIRED',
+              unlockedAt: now.toISOString(),
+            },
           });
 
-          await this.realtime.broadcast(`block:${plot.blockId}`, 'PLOT_UNLOCKED', {
-            plotId: plot.id,
-            blockId: plot.blockId,
-            plotNumber: plot.plotNumber,
-            reason: 'LOCK_EXPIRED',
-            unlockedAt: now.toISOString(),
+          pendingBroadcasts.push({
+            channel: `block:${plot.blockId}`,
+            event: 'PLOT_UNLOCKED',
+            payload: {
+              plotId: plot.id,
+              blockId: plot.blockId,
+              plotNumber: plot.plotNumber,
+              reason: 'LOCK_EXPIRED',
+              unlockedAt: now.toISOString(),
+            },
           });
 
           clearedPlotLocks++;
@@ -192,13 +207,17 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
             },
           });
 
-          // Dispatched Realtime Broadcast
-          await this.realtime.broadcast('content', 'CONTENT_UNLOCKED', {
-            blockId: block.id,
-            section: block.section,
-            title: block.title,
-            reason: 'LOCK_EXPIRED',
-            unlockedAt: now.toISOString(),
+          // Queue Realtime Broadcast (dispatched post-commit)
+          pendingBroadcasts.push({
+            channel: 'content',
+            event: 'CONTENT_UNLOCKED',
+            payload: {
+              blockId: block.id,
+              section: block.section,
+              title: block.title,
+              reason: 'LOCK_EXPIRED',
+              unlockedAt: now.toISOString(),
+            },
           });
 
           clearedContentLocks++;
@@ -277,31 +296,54 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
               source: 'expire',
             });
 
-            await this.realtime.broadcast('plots', 'PLOT_STATUS_CHANGED', {
-              plotId: res.plotId,
-              status: 'available',
-              reason: 'RESERVATION_EXPIRED',
+            pendingBroadcasts.push({
+              channel: 'plots',
+              event: 'PLOT_STATUS_CHANGED',
+              payload: {
+                plotId: res.plotId,
+                status: 'available',
+                reason: 'RESERVATION_EXPIRED',
+              },
             });
 
-            await this.realtime.broadcast(`block:${currentPlot.blockId}`, 'PLOT_AVAILABLE', {
-              plotId: res.plotId,
-              status: 'available',
-              reason: 'RESERVATION_EXPIRED',
+            pendingBroadcasts.push({
+              channel: `block:${currentPlot.blockId}`,
+              event: 'PLOT_AVAILABLE',
+              payload: {
+                plotId: res.plotId,
+                status: 'available',
+                reason: 'RESERVATION_EXPIRED',
+              },
             });
           }
 
-
-          await this.realtime.broadcast('reservations', 'RESERVATION_EXPIRED', {
-            reservationId: res.id,
-            plotId: res.plotId,
-            customerName: res.customerName,
-            expiredAt: now.toISOString(),
+          pendingBroadcasts.push({
+            channel: 'reservations',
+            event: 'RESERVATION_EXPIRED',
+            payload: {
+              reservationId: res.id,
+              plotId: res.plotId,
+              customerName: res.customerName,
+              expiredAt: now.toISOString(),
+            },
           });
 
           expiredReservations++;
           this.logger.log(`[SWEEP] Expired reservation ${res.id} for plot ${res.plotId}`);
         }
       });
+
+      // ── 4. POST-COMMIT REALTIME BROADCAST DISPATCH ──
+      // Runs outside the database transaction with individual failure isolation
+      for (const item of pendingBroadcasts) {
+        try {
+          await this.realtime.broadcast(item.channel, item.event, item.payload);
+        } catch (broadcastErr: any) {
+          this.logger.warn(
+            `[SWEEP] Post-commit broadcast failed for ${item.channel}:${item.event} - ${broadcastErr?.message || broadcastErr}`,
+          );
+        }
+      }
 
       this.totalPlotLocksCleared += clearedPlotLocks;
       this.totalContentLocksCleared += clearedContentLocks;

@@ -257,6 +257,8 @@ model CustomerStrike {
   receiptId  String?
   assignedBy String
   assignedAt DateTime @default(now())
+
+  @@index([customerId, assignedAt(sort: Desc)])
 }
 
 // ── 4. Reservations & Bookings ──
@@ -441,6 +443,8 @@ model CustomerDocument {
   fileSizeKb   Int
   uploadedAt   DateTime     @default(now())
   uploadedById String
+
+  @@index([customerId])
 }
 
 // ── 7. System-Generated Documents

@@ -56,11 +56,14 @@ export class MeService {
     });
   }
 
-  async getPayments(customerId: string) {
+  async getPayments(customerId: string, plotId?: string) {
     return this.prisma.withScopedSession({ role: 'customer', customerId }, async (tx) => {
-      return tx.paymentRecord.findMany({
+      const records = await tx.paymentRecord.findMany({
         where: {
-          booking: { customerId },
+          booking: {
+            customerId,
+            ...(plotId && plotId !== 'all' ? { plotId } : {}),
+          },
         },
         select: {
           id: true,
@@ -68,14 +71,42 @@ export class MeService {
           feeType: true,
           installmentNumber: true,
           dueDate: true,
+          paidDate: true,
+          transactionRef: true,
           amount: true,
           paidAmount: true,
           status: true,
+          booking: {
+            select: {
+              plotId: true,
+              plot: {
+                select: {
+                  plotNumber: true,
+                },
+              },
+            },
+          },
         },
         orderBy: {
           dueDate: 'desc',
         },
       });
+
+      return records.map((record: any) => ({
+        id: record.id,
+        bookingId: record.bookingId,
+        feeType: record.feeType,
+        installmentNumber: record.installmentNumber,
+        dueDate: record.dueDate,
+        paidDate: record.paidDate,
+        transactionRef: record.transactionRef,
+        amount: record.amount,
+        paidAmount: record.paidAmount,
+        status: record.status,
+        plotId: record.booking?.plotId ?? null,
+        plotNumber: record.booking?.plot?.plotNumber ?? null,
+        booking: record.booking,
+      }));
     });
   }
 
