@@ -164,7 +164,7 @@ describe('PERF-01: Sweep Transaction / Realtime Separation Test Suite', () => {
     const result = await sweepService.runSweep();
 
     assert.equal(result.clearedPlotLocks, 1);
-    assert.equal(result.clearedContentLocks, 1);
+    // clearedContentLocks removed in OCC
     assert.equal(result.expiredReservations, 1);
 
     const commitTs = deps.getCommitTimestamp();
@@ -205,7 +205,8 @@ describe('PERF-01: Sweep Transaction / Realtime Separation Test Suite', () => {
     await sweepService.runSweep();
 
     // 1 expired plot (2 broadcasts) + 1 expired content block (1 broadcast) + 1 expired reservation restoring plot (3 broadcasts) = 6 total
-    assert.equal(deps.broadcastCalls.length, 6, 'Exactly 6 broadcasts must be dispatched');
+    // 1 expired plot (2 broadcasts) + 1 expired reservation restoring plot (3 broadcasts) = 5 total (CMS lock sweep removed)
+    assert.equal(deps.broadcastCalls.length, 5, 'Exactly 5 broadcasts must be dispatched');
 
     // 1. Plot unlock global
     assert.equal(deps.broadcastCalls[0].channel, 'plots');
@@ -220,32 +221,25 @@ describe('PERF-01: Sweep Transaction / Realtime Separation Test Suite', () => {
     assert.equal(deps.broadcastCalls[1].event, 'PLOT_UNLOCKED');
     assert.equal(deps.broadcastCalls[1].payload.plotId, 'plot-1');
 
-    // 3. Content unlock
-    assert.equal(deps.broadcastCalls[2].channel, 'content');
-    assert.equal(deps.broadcastCalls[2].event, 'CONTENT_UNLOCKED');
-    assert.equal(deps.broadcastCalls[2].payload.blockId, 'content-1');
-    assert.equal(deps.broadcastCalls[2].payload.section, 'hero');
-    assert.equal(deps.broadcastCalls[2].payload.title, 'Hero Banner');
+    // 3. Plot status changed (restored)
+    assert.equal(deps.broadcastCalls[2].channel, 'plots');
+    assert.equal(deps.broadcastCalls[2].event, 'PLOT_STATUS_CHANGED');
+    assert.equal(deps.broadcastCalls[2].payload.plotId, 'plot-res-1');
+    assert.equal(deps.broadcastCalls[2].payload.status, 'available');
+    assert.equal(deps.broadcastCalls[2].payload.reason, 'RESERVATION_EXPIRED');
 
-    // 4. Plot status changed (restored)
-    assert.equal(deps.broadcastCalls[3].channel, 'plots');
-    assert.equal(deps.broadcastCalls[3].event, 'PLOT_STATUS_CHANGED');
+    // 4. Block plot available
+    assert.equal(deps.broadcastCalls[3].channel, 'block:royal');
+    assert.equal(deps.broadcastCalls[3].event, 'PLOT_AVAILABLE');
     assert.equal(deps.broadcastCalls[3].payload.plotId, 'plot-res-1');
     assert.equal(deps.broadcastCalls[3].payload.status, 'available');
-    assert.equal(deps.broadcastCalls[3].payload.reason, 'RESERVATION_EXPIRED');
 
-    // 5. Block plot available
-    assert.equal(deps.broadcastCalls[4].channel, 'block:royal');
-    assert.equal(deps.broadcastCalls[4].event, 'PLOT_AVAILABLE');
+    // 5. Reservation expired
+    assert.equal(deps.broadcastCalls[4].channel, 'reservations');
+    assert.equal(deps.broadcastCalls[4].event, 'RESERVATION_EXPIRED');
+    assert.equal(deps.broadcastCalls[4].payload.reservationId, 'res-1');
     assert.equal(deps.broadcastCalls[4].payload.plotId, 'plot-res-1');
-    assert.equal(deps.broadcastCalls[4].payload.status, 'available');
-
-    // 6. Reservation expired
-    assert.equal(deps.broadcastCalls[5].channel, 'reservations');
-    assert.equal(deps.broadcastCalls[5].event, 'RESERVATION_EXPIRED');
-    assert.equal(deps.broadcastCalls[5].payload.reservationId, 'res-1');
-    assert.equal(deps.broadcastCalls[5].payload.plotId, 'plot-res-1');
-    assert.equal(deps.broadcastCalls[5].payload.customerName, 'John Doe');
+    assert.equal(deps.broadcastCalls[4].payload.customerName, 'John Doe');
   });
 
   test('4. One failed broadcast does not prevent subsequent broadcasts', async () => {
@@ -257,14 +251,13 @@ describe('PERF-01: Sweep Transaction / Realtime Separation Test Suite', () => {
     const result = await sweepService.runSweep();
 
     assert.equal(result.clearedPlotLocks, 1);
-    assert.equal(result.clearedContentLocks, 1);
+    // clearedContentLocks removed in OCC
     assert.equal(result.expiredReservations, 1);
 
     // Broadcasts for 'block:royal', 'content', and 'reservations' must still have succeeded
     const successfulChannels = deps.broadcastCalls.map((c) => c.channel);
     assert.ok(successfulChannels.includes('block:royal'), 'Must still broadcast to block:royal');
-    assert.ok(successfulChannels.includes('content'), 'Must still broadcast to content');
-    assert.ok(successfulChannels.includes('reservations'), 'Must still broadcast to reservations');
+        assert.ok(successfulChannels.includes('reservations'), 'Must still broadcast to reservations');
   });
 
   test('5. Advisory-lock contention results in zero mutations and zero broadcasts', async () => {
@@ -276,7 +269,6 @@ describe('PERF-01: Sweep Transaction / Realtime Separation Test Suite', () => {
 
     assert.deepEqual(result, {
       clearedPlotLocks: 0,
-      clearedContentLocks: 0,
       expiredReservations: 0,
     });
     assert.equal(deps.broadcastCalls.length, 0, 'Zero broadcasts when advisory lock is busy');

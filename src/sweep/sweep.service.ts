@@ -8,7 +8,8 @@ export interface SweepStatus {
   totalSweepsRun: number;
   lastSweepTime: string | null;
   totalPlotLocksCleared: number;
-  totalContentLocksCleared: number;
+  /** @deprecated CMS editing locks retired */
+  totalContentLocksCleared?: number;
   totalReservationsExpired: number;
   intervalMs: number;
 }
@@ -67,20 +68,17 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
 
   async runSweep(): Promise<{
     clearedPlotLocks: number;
-    clearedContentLocks: number;
-    expiredReservations: number;
+        expiredReservations: number;
   }> {
     if (this.isRunning) {
-      return { clearedPlotLocks: 0, clearedContentLocks: 0, expiredReservations: 0 };
+      return { clearedPlotLocks: 0, expiredReservations: 0 };
     }
 
     this.isRunning = true;
     const now = new Date();
     const plotLockExpiryThreshold = new Date(now.getTime() - 10 * 60 * 1000); // 10 minutes
-    const contentLockExpiryThreshold = new Date(now.getTime() - 30 * 60 * 1000); // 30 minutes
 
     let clearedPlotLocks = 0;
-    let clearedContentLocks = 0;
     let expiredReservations = 0;
     const pendingBroadcasts: PendingSweepBroadcast[] = [];
 
@@ -168,60 +166,6 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
 
           clearedPlotLocks++;
           this.logger.log(`[SWEEP] Cleared expired plot lock for Plot ${plot.plotNumber} (${plot.blockId})`);
-        }
-
-        // ── 2. Expire Content CMS Locks (> 30 minutes) ──
-        const expiredContent = await tx.contentBlock.findMany({
-          where: {
-            lockedBy: { not: null },
-            lockedAt: { lt: contentLockExpiryThreshold },
-          },
-        });
-
-        for (const block of expiredContent) {
-          await tx.contentBlock.update({
-            where: { id: block.id },
-            data: {
-              lockedBy: null,
-              lockedAt: null,
-            },
-          });
-
-          await tx.auditEntry.create({
-            data: {
-              actorId: 'system',
-              actorName: 'System Background Worker',
-              actorRole: 'system',
-              action: 'CONTENT_LOCK_EXPIRED',
-              entityType: 'ContentBlock',
-              entityId: block.id,
-              details: JSON.stringify({
-                reason: 'Content block lock exceeded 30-minute validity threshold',
-                section: block.section,
-                title: block.title,
-                previousLockedBy: block.lockedBy,
-                lockedAt: block.lockedAt,
-              }),
-              oldValue: { lockedBy: block.lockedBy, lockedAt: block.lockedAt },
-              newValue: { lockedBy: null, lockedAt: null },
-            },
-          });
-
-          // Queue Realtime Broadcast (dispatched post-commit)
-          pendingBroadcasts.push({
-            channel: 'content',
-            event: 'CONTENT_UNLOCKED',
-            payload: {
-              blockId: block.id,
-              section: block.section,
-              title: block.title,
-              reason: 'LOCK_EXPIRED',
-              unlockedAt: now.toISOString(),
-            },
-          });
-
-          clearedContentLocks++;
-          this.logger.log(`[SWEEP] Cleared expired content lock for ${block.title} (${block.section})`);
         }
 
         // ── 3. Expire Active Reservations (validUntil < NOW) ──
@@ -346,7 +290,6 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
       }
 
       this.totalPlotLocksCleared += clearedPlotLocks;
-      this.totalContentLocksCleared += clearedContentLocks;
       this.totalReservationsExpired += expiredReservations;
       this.lastSweepTime = now;
       this.totalSweepsRun++;
@@ -357,7 +300,7 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
       this.isRunning = false;
     }
 
-    return { clearedPlotLocks, clearedContentLocks, expiredReservations };
+    return { clearedPlotLocks, expiredReservations };
   }
 
   getStatus(): SweepStatus {
@@ -366,7 +309,7 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
       totalSweepsRun: this.totalSweepsRun,
       lastSweepTime: this.lastSweepTime ? this.lastSweepTime.toISOString() : null,
       totalPlotLocksCleared: this.totalPlotLocksCleared,
-      totalContentLocksCleared: this.totalContentLocksCleared,
+      totalContentLocksCleared: 0,
       totalReservationsExpired: this.totalReservationsExpired,
       intervalMs: this.intervalMs,
     };
