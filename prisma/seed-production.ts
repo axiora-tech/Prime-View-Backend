@@ -1,3 +1,4 @@
+/// <reference types="node" />
 import { PrismaClient } from '@prisma/client';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -98,8 +99,23 @@ async function main() {
     for (const c of content) {
       await prisma.contentBlock.upsert({
         where: { id: c.id },
-        update: { section: c.section, title: c.title, subtitle: c.subtitle, content: c.content, metadata: c.metadata },
-        create: { id: c.id, section: c.section, title: c.title, subtitle: c.subtitle, content: c.content, metadata: c.metadata },
+        update: {
+          section: c.section,
+          title: c.title,
+          subtitle: c.subtitle,
+          content: c.content,
+          metadata: c.metadata,
+          version: { increment: 1 },
+        },
+        create: {
+          id: c.id,
+          section: c.section,
+          title: c.title,
+          subtitle: c.subtitle,
+          content: c.content,
+          metadata: c.metadata,
+          version: 1,
+        },
       });
     }
     console.log(`✓ Upserted ${content.length} content blocks.`);

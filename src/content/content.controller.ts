@@ -44,7 +44,7 @@ export class ContentController {
     return this.contentService.createContentBlock(dto, session);
   }
 
-  // --- Lock acquisition (supports /content/:id/lock and /content/blocks/:id/lock) ---
+  // --- Deprecated Lock acquisition no-ops (supports /content/:id/lock and /content/blocks/:id/lock) ---
   @Post(':id/lock')
   @HttpCode(HttpStatus.OK)
   async acquireContentLock(
@@ -63,7 +63,7 @@ export class ContentController {
     return this.contentService.acquireContentLock(id, session);
   }
 
-  // --- Lock release (supports POST and DELETE) ---
+  // --- Deprecated Lock release no-ops (supports POST and DELETE) ---
   @Post(':id/release-lock')
   @HttpCode(HttpStatus.OK)
   async releaseContentLockPost(

@@ -55,7 +55,6 @@ const EVENT1_DEFAULT_GALLERY = [
 
 @Injectable()
 export class ContentService {
-  private readonly lockExpiryMs = 30 * 60 * 1000; // 30 minutes
   private readonly publicCache = new Map<string, { timestamp: number; data: any }>();
   private readonly cacheTtlMs = 60 * 1000; // 60s short-term cache for repeated public reads
 
@@ -67,6 +66,7 @@ export class ContentService {
   /**
    * 1. GET /content
    * List all CMS content blocks with optional section filtering ('plans' | 'events').
+   * Returns optimistic concurrency version with each block.
    */
   async getContentBlocks(section?: 'plans' | 'events', session?: any, query?: any) {
     if (!session && (!query || !query.page)) {
@@ -98,7 +98,7 @@ export class ContentService {
             skip,
             take: pageSize,
           }),
-          tx.contentBlock.count({ where })
+          tx.contentBlock.count({ where }),
         ]);
       });
     } else {
@@ -109,76 +109,61 @@ export class ContentService {
           skip,
           take: pageSize,
         }),
-        this.prisma.contentBlock.count({ where })
+        this.prisma.contentBlock.count({ where }),
       ]);
     }
 
-    // Check expired locks and enrich with lockedByName
-    const now = Date.now();
-    const enriched = await Promise.all(
-      blocks.map(async (block) => {
-        let isLockActive = false;
-        let lockedByName: string | null = null;
-
-        if (block.lockedBy && block.lockedAt) {
-          if (now - block.lockedAt.getTime() <= this.lockExpiryMs) {
-            isLockActive = true;
-            const admin = await this.prisma.adminUser.findUnique({
-              where: { id: block.lockedBy! },
-              select: { fullName: true, username: true },
-            });
-            lockedByName = admin ? (admin.fullName || admin.username) : 'Another Administrator';
-          }
-        }
-
-        let metadata = block.metadata;
-        if (metadata && typeof metadata === 'object') {
-          const m = { ...(metadata as Record<string, any>) };
-          if (block.id === 'plan-02-kanal') {
-            const isR2Url = m.imageUrl && (m.imageUrl.includes('r2.cloudflarestorage.com') || m.imageUrl.includes('prime-view/'));
-            if (!m.imageUrl || (!isR2Url && (m.imageUrl.includes('sample.jpg') || m.imageUrl.includes('cloudinary')))) {
-              m.imageUrl = '/new assests/our plan assests/card 6.png';
-            } else {
-              m.imageUrl = normalizeImagePath(m.imageUrl);
-            }
-          } else if (block.id === 'event-pre-launch-ceremony' || block.id.includes('pre-launch')) {
-            const isR2Url = m.imageUrl && (m.imageUrl.includes('r2.cloudflarestorage.com') || m.imageUrl.includes('prime-view/'));
-            if (!m.imageUrl || (!isR2Url && (m.imageUrl.includes('sample.jpg') || m.imageUrl.includes('QAS07562')))) {
-              m.imageUrl = '/new assests/Events and media/event1/QAS07033.JPG_2K_202609031135.jpeg';
-            } else {
-              m.imageUrl = normalizeImagePath(m.imageUrl);
-            }
-            if (!Array.isArray(m.galleryImages) || m.galleryImages.length === 0 || (m.galleryImages.length === 1 && m.galleryImages[0].includes('sample'))) {
-              m.galleryImages = EVENT1_DEFAULT_GALLERY;
-            } else {
-              m.galleryImages = m.galleryImages.map((g: string) => normalizeImagePath(g));
-            }
+    const enriched = blocks.map((block) => {
+      let metadata = block.metadata;
+      if (metadata && typeof metadata === 'object') {
+        const m = { ...(metadata as Record<string, any>) };
+        if (block.id === 'plan-02-kanal') {
+          const isR2Url = m.imageUrl && (m.imageUrl.includes('r2.cloudflarestorage.com') || m.imageUrl.includes('prime-view/'));
+          if (!m.imageUrl || (!isR2Url && (m.imageUrl.includes('sample.jpg') || m.imageUrl.includes('cloudinary')))) {
+            m.imageUrl = '/new assests/our plan assests/card 6.png';
           } else {
-            if (typeof m.imageUrl === 'string') {
-              m.imageUrl = normalizeImagePath(m.imageUrl);
-            }
-            if (Array.isArray(m.galleryImages)) {
-              m.galleryImages = m.galleryImages.map((g: string) => normalizeImagePath(g));
-            }
+            m.imageUrl = normalizeImagePath(m.imageUrl);
           }
-          metadata = m;
+        } else if (block.id === 'event-pre-launch-ceremony' || block.id.includes('pre-launch')) {
+          const isR2Url = m.imageUrl && (m.imageUrl.includes('r2.cloudflarestorage.com') || m.imageUrl.includes('prime-view/'));
+          if (!m.imageUrl || (!isR2Url && (m.imageUrl.includes('sample.jpg') || m.imageUrl.includes('QAS07562')))) {
+            m.imageUrl = '/new assests/Events and media/event1/QAS07033.JPG_2K_202609031135.jpeg';
+          } else {
+            m.imageUrl = normalizeImagePath(m.imageUrl);
+          }
+          if (!Array.isArray(m.galleryImages) || m.galleryImages.length === 0 || (m.galleryImages.length === 1 && m.galleryImages[0].includes('sample'))) {
+            m.galleryImages = EVENT1_DEFAULT_GALLERY;
+          } else {
+            m.galleryImages = m.galleryImages.map((g: string) => normalizeImagePath(g));
+          }
+        } else {
+          if (typeof m.imageUrl === 'string') {
+            m.imageUrl = normalizeImagePath(m.imageUrl);
+          }
+          if (Array.isArray(m.galleryImages)) {
+            m.galleryImages = m.galleryImages.map((g: string) => normalizeImagePath(g));
+          }
         }
+        metadata = m;
+      }
 
-        return {
-          ...block,
-          metadata,
-          lockedBy: isLockActive ? block.lockedBy : null,
-          lockedAt: isLockActive ? block.lockedAt : null,
-          lockedByName: isLockActive ? lockedByName : null,
-        };
-      }),
-    );
+      return {
+        ...block,
+        version: block.version ?? 1,
+        metadata,
+        lockedBy: null,
+        lockedAt: null,
+        lockedByName: null,
+      };
+    });
+
     const result = { ok: true, blocks: enriched, total, page, pageSize };
     if (!session && (!query || !query.page)) {
       this.publicCache.set(section || 'all', { timestamp: Date.now(), data: result });
     }
     return result;
   }
+
   sanitizeMetadataImages(metadata?: any) {
     if (!metadata || typeof metadata !== 'object') return metadata;
     const next = { ...metadata };
@@ -218,7 +203,8 @@ export class ContentService {
 
   /**
    * 2. POST /content/:id/lock or /content/blocks/:id/lock
-   * Acquire a 30-minute soft edit lock on a CMS content block.
+   * @deprecated CMS editing locks are retired. Optimistic Concurrency Control is active.
+   * Retained as a safe no-op for backward compatibility during rolling deployments.
    */
   async acquireContentLock(blockId: string, session: any) {
     if (session.role !== 'super_admin' && !session.permissions?.can_edit_content) {
@@ -228,8 +214,6 @@ export class ContentService {
       });
     }
 
-    const now = new Date();
-
     const block = await this.prisma.withScopedSession(session, async (tx) => {
       return tx.contentBlock.findUnique({ where: { id: blockId } });
     });
@@ -241,127 +225,36 @@ export class ContentService {
       });
     }
 
-    // Check if locked by another admin and not expired (30m)
-    if (block.lockedBy && block.lockedBy !== session.adminId) {
-      if (block.lockedAt && now.getTime() - block.lockedAt.getTime() <= this.lockExpiryMs) {
-        const lockingAdmin = await this.prisma.adminUser.findUnique({
-          where: { id: block.lockedBy! },
-          select: { fullName: true, username: true },
-        });
-
-        const lockedByName = lockingAdmin ? (lockingAdmin.fullName || lockingAdmin.username) : 'Another Administrator';
-
-        throw new ConflictException({
-          error: 'LOCKED_BY_ANOTHER',
-          message: `This content block is currently locked and being edited by ${lockedByName}.`,
-          lockedByName,
-          lockedAt: block.lockedAt.getTime(),
-        });
-      }
-    }
-
-    // Acquire lock in transaction
-    const result = await this.prisma.withScopedSession(session, async (tx) => {
-      const updated = await tx.contentBlock.update({
-        where: { id: blockId },
-        data: {
-          lockedBy: session.adminId,
-          lockedAt: now,
-        },
-      });
-
-      await tx.auditEntry.create({
-        data: {
-          actorId: session.adminId || session.username,
-          actorName: session.fullName || session.username,
-          actorRole: session.role,
-          action: 'CONTENT_LOCK_ACQUIRED',
-          entityType: 'content',
-          entityId: blockId,
-          details: `Admin ${session.fullName || session.username} acquired 30m CMS edit lock on "${block.title}"`,
-          newValue: { lockedBy: session.adminId, lockedAt: now },
-        },
-      });
-
-      return updated;
-    });
-
-    await this.realtime.broadcast('content', 'CONTENT_LOCKED', {
-      contentBlockId: blockId,
-      lockedBy: session.adminId,
-      lockedByName: session.fullName || session.username,
-      lockedAt: now.getTime(),
-    });
-
-    this.publicCache.clear();
-
     return {
       ok: true,
+      deprecated: true,
+      message: 'CMS editing locks have been retired. Optimistic Concurrency Control is active.',
       block: {
-        ...result,
-        lockedByName: session.fullName || session.username,
+        ...block,
+        version: block.version ?? 1,
+        lockedBy: null,
+        lockedAt: null,
+        lockedByName: null,
       },
     };
   }
 
   /**
    * 3. POST /content/:id/release-lock or DELETE /content/:id/lock
-   * Release an active CMS content edit lock.
+   * @deprecated CMS editing locks are retired. Optimistic Concurrency Control is active.
+   * Retained as a safe no-op for backward compatibility during rolling deployments.
    */
   async releaseContentLock(blockId: string, session: any) {
-    const block = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.contentBlock.findUnique({ where: { id: blockId } });
-    });
-
-    if (!block) {
-      throw new NotFoundException({
-        error: 'CONTENT_BLOCK_NOT_FOUND',
-        message: 'Content block not found.',
-      });
-    }
-
-    if (block.lockedBy !== session.adminId && session.role !== 'super_admin') {
-      throw new ForbiddenException({
-        error: 'NOT_LOCK_HOLDER',
-        message: 'Only the lock holder or a Super Admin can release this CMS edit lock.',
-      });
-    }
-
-    await this.prisma.withScopedSession(session, async (tx) => {
-      await tx.contentBlock.update({
-        where: { id: blockId },
-        data: {
-          lockedBy: null,
-          lockedAt: null,
-        },
-      });
-
-      await tx.auditEntry.create({
-        data: {
-          actorId: session.adminId || session.username,
-          actorName: session.fullName || session.username,
-          actorRole: session.role,
-          action: 'CONTENT_LOCK_RELEASED',
-          entityType: 'content',
-          entityId: blockId,
-          details: `Released CMS edit lock on "${block.title}"`,
-        },
-      });
-    });
-
-    await this.realtime.broadcast('content', 'CONTENT_UNLOCKED', {
-      contentBlockId: blockId,
-      reason: 'MANUAL_RELEASE',
-    });
-
-    this.publicCache.clear();
-
-    return { ok: true };
+    return {
+      ok: true,
+      deprecated: true,
+      message: 'CMS editing locks have been retired. No lock release required.',
+    };
   }
 
   /**
    * 4. POST /content/:id/save or /content/blocks/:id/save
-   * Save updates to a content block atomically and release edit lock.
+   * Save updates to a content block atomically using Optimistic Concurrency Control (OCC).
    */
   async saveContentBlock(blockId: string, dto: SaveContentBlockDto, session: any) {
     if (session.role !== 'super_admin' && !session.permissions?.can_edit_content) {
@@ -371,67 +264,94 @@ export class ContentService {
       });
     }
 
-    const now = new Date();
-
-    const block = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.contentBlock.findUnique({ where: { id: blockId } });
-    });
-
-    if (!block) {
-      throw new NotFoundException({
-        error: 'CONTENT_BLOCK_NOT_FOUND',
-        message: 'Content block not found.',
+    if (dto.version === undefined || dto.version === null || typeof dto.version !== 'number' || !Number.isInteger(dto.version) || dto.version < 1) {
+      throw new BadRequestException({
+        error: 'INVALID_VERSION',
+        message: 'A valid integer version (>= 1) is required for optimistic concurrency control.',
       });
     }
 
-    // Verify lock ownership: if locked by another and unexpired, reject with LOCK_LOST
-    if (block.lockedBy && block.lockedBy !== session.adminId && session.role !== 'super_admin') {
-      if (block.lockedAt && now.getTime() - block.lockedAt.getTime() <= this.lockExpiryMs) {
-        throw new ConflictException({
-          error: 'LOCK_LOST',
-          message: 'Edit lock was lost or belongs to another admin.',
-        });
-      }
-    }
-
-    const existingMetadata = (block.metadata as Record<string, any>) || {};
-    const incomingMetadata = (dto.metadata || {}) as Record<string, any>;
-    const mergedMetadata: Record<string, any> = {
-      ...existingMetadata,
-      ...(dto.category ? { category: dto.category.trim() } : {}),
-      ...incomingMetadata,
-    };
-
-    // If any field in incomingMetadata was explicitly passed as null, undefined, or empty string, remove it so deletions persist
-    for (const [key, val] of Object.entries(incomingMetadata)) {
-      if (val === null || val === undefined || val === '') {
-        delete mergedMetadata[key];
-      }
-    }
-
-    const updatedMetadata = await this.sanitizeMetadataImages(mergedMetadata);
-
-    const oldSnapshot = {
-      title: block.title,
-      subtitle: block.subtitle,
-      content: block.content,
-      metadata: block.metadata,
-    };
+    const now = new Date();
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
-      const updated = await tx.contentBlock.update({
-        where: { id: blockId },
+      const block = await tx.contentBlock.findUnique({ where: { id: blockId } });
+
+      if (!block) {
+        throw new NotFoundException({
+          error: 'CONTENT_BLOCK_NOT_FOUND',
+          message: 'Content block not found.',
+        });
+      }
+
+      const existingMetadata = (block.metadata as Record<string, any>) || {};
+      const incomingMetadata = (dto.metadata || {}) as Record<string, any>;
+      const mergedMetadata: Record<string, any> = {
+        ...existingMetadata,
+        ...(dto.category ? { category: dto.category.trim() } : {}),
+        ...incomingMetadata,
+      };
+
+      // If any field in incomingMetadata was explicitly passed as null, undefined, or empty string, remove it so deletions persist
+      for (const [key, val] of Object.entries(incomingMetadata)) {
+        if (val === null || val === undefined || val === '') {
+          delete mergedMetadata[key];
+        }
+      }
+
+      const updatedMetadata = await this.sanitizeMetadataImages(mergedMetadata);
+
+      const oldSnapshot = {
+        title: block.title,
+        subtitle: block.subtitle,
+        content: block.content,
+        metadata: block.metadata,
+        version: block.version,
+      };
+
+      // Atomic conditional update requiring the stored version to match submitted version
+      const updateResult = await tx.contentBlock.updateMany({
+        where: {
+          id: blockId,
+          version: dto.version,
+        },
         data: {
           title: dto.title !== undefined ? dto.title.trim() : block.title,
           subtitle: dto.subtitle !== undefined ? dto.subtitle.trim() : block.subtitle,
           content: dto.content !== undefined ? dto.content.trim() : block.content,
           metadata: updatedMetadata,
+          version: { increment: 1 },
           lastModifiedBy: session.fullName || session.username,
           lastModifiedAt: now,
           lockedBy: null,
           lockedAt: null,
         },
       });
+
+      if (updateResult.count === 0) {
+        // Concurrency conflict or block deleted
+        const latest = await tx.contentBlock.findUnique({ where: { id: blockId } });
+        if (!latest) {
+          throw new NotFoundException({
+            error: 'CONTENT_BLOCK_NOT_FOUND',
+            message: 'Content block not found.',
+          });
+        }
+
+        throw new ConflictException({
+          error: 'CONTENT_VERSION_CONFLICT',
+          message: 'This content was modified by another administrator while you were editing. Please reload the latest version before saving.',
+          currentVersion: latest.version,
+          submittedVersion: dto.version,
+        });
+      }
+
+      const updated = await tx.contentBlock.findUnique({ where: { id: blockId } });
+      if (!updated) {
+        throw new NotFoundException({
+          error: 'CONTENT_BLOCK_NOT_FOUND',
+          message: 'Content block not found after update.',
+        });
+      }
 
       await tx.auditEntry.create({
         data: {
@@ -441,13 +361,14 @@ export class ContentService {
           action: 'CONTENT_UPDATED',
           entityType: 'content',
           entityId: blockId,
-          details: `Updated content block "${updated.title}" (${updated.section})`,
+          details: `Updated content block "${updated.title}" (${updated.section}) [v${updated.version}]`,
           oldValue: oldSnapshot,
           newValue: {
             title: updated.title,
             subtitle: updated.subtitle,
             content: updated.content,
             metadata: updated.metadata,
+            version: updated.version,
           },
         },
       });
@@ -457,12 +378,8 @@ export class ContentService {
 
     await this.realtime.broadcast('content', 'CONTENT_SAVED', {
       contentBlockId: blockId,
+      version: result.version,
       modifiedBy: session.fullName || session.username,
-    });
-
-    await this.realtime.broadcast('content', 'CONTENT_UNLOCKED', {
-      contentBlockId: blockId,
-      reason: 'SAVE_COMPLETED',
     });
 
     this.publicCache.clear();
@@ -472,7 +389,7 @@ export class ContentService {
 
   /**
    * 5. POST /content
-   * Create a new content block (plan or event) in the CMS.
+   * Create a new content block (plan or event) in the CMS. Initialized with version 1.
    */
   async createContentBlock(dto: CreateContentBlockDto, session: any) {
     if (session.role !== 'super_admin' && !session.permissions?.can_edit_content) {
@@ -506,6 +423,7 @@ export class ContentService {
           subtitle: dto.subtitle?.trim() || null,
           content: dto.content.trim(),
           metadata,
+          version: 1,
           lastModifiedBy: session.fullName || session.username,
           lastModifiedAt: now,
         },
@@ -519,7 +437,7 @@ export class ContentService {
           action: 'CONTENT_CREATED',
           entityType: 'content',
           entityId: id,
-          details: `Created new ${dto.section} content block: "${created.title}"`,
+          details: `Created new ${dto.section} content block: "${created.title}" [v1]`,
           newValue: created as any,
         },
       });
@@ -529,6 +447,7 @@ export class ContentService {
 
     await this.realtime.broadcast('content', 'CONTENT_CREATED', {
       contentBlockId: id,
+      version: 1,
       createdBy: session.fullName || session.username,
     });
 
@@ -571,7 +490,12 @@ export class ContentService {
           action: 'CONTENT_DELETED',
           entityType: 'content',
           entityId: blockId,
-          details: `Deleted ${block.section} content block: "${block.title}"`,
+          details: `Deleted ${block.section} content block: "${block.title}" [v${block.version}]`,
+          oldValue: {
+            title: block.title,
+            section: block.section,
+            version: block.version,
+          },
         },
       });
     });

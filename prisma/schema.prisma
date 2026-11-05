@@ -485,6 +485,7 @@ model ContentBlock {
   subtitle       String?
   content        String
   metadata       Json // { price, size, date, location, imageUrl, galleryImages, featured, tags }
+  version        Int            @default(1)
   lockedBy       String?
   lockedAt       DateTime?
   lastModifiedBy String?
