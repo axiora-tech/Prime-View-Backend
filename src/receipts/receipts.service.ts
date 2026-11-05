@@ -722,20 +722,29 @@ export class ReceiptsService {
       });
     }
 
-    const where: any = {};
+    const conditions: Prisma.Sql[] = [];
+
     if (statusFilter && statusFilter !== 'all') {
       const normalized = statusFilter === 'declined' ? 'rejected' : statusFilter;
-      where.status = normalized as ReceiptStatus;
+      conditions.push(Prisma.sql`r."status" = ${normalized}::"ReceiptStatus"`);
     }
-    if (search) {
-      where.OR = [
-        { customer: { fullName: { contains: search, mode: 'insensitive' } } },
-        { customer: { membershipNo: { contains: search, mode: 'insensitive' } } },
-        { depositoryBank: { contains: search, mode: 'insensitive' } },
-        { transactionRef: { contains: search, mode: 'insensitive' } },
-        { slipNumber: { contains: search, mode: 'insensitive' } }
-      ];
+
+    const escapeChar = '\\';
+    if (search && search.trim()) {
+      const escapedSearch = search.trim().replace(/[\\%_]/g, '\\$&');
+      const s = `%${escapedSearch}%`;
+      conditions.push(Prisma.sql`(
+        c."fullName" ILIKE ${s} ESCAPE ${escapeChar}
+        OR c."membershipNo" ILIKE ${s} ESCAPE ${escapeChar}
+        OR r."depositoryBank" ILIKE ${s} ESCAPE ${escapeChar}
+        OR r."transactionRef" ILIKE ${s} ESCAPE ${escapeChar}
+        OR r."slipNumber" ILIKE ${s} ESCAPE ${escapeChar}
+      )`);
     }
+
+    const whereClause = conditions.length > 0
+      ? Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`
+      : Prisma.empty;
 
     const parsedPageSize = Math.min(Number(pageSize) || 10, 10);
     const parsedPage = Math.max(1, Number(page) || 1);
@@ -744,147 +753,180 @@ export class ReceiptsService {
 
     let total = 0;
     const enriched = await this.prisma.withScopedSession(session, async (tx) => {
-      const [totalCount, receipts] = await Promise.all([
-        tx.receiptSubmission.count({ where }),
-        tx.receiptSubmission.findMany({
-          where,
-          skip,
-          take,
-          select: {
-            id: true,
-            customerId: true,
-            bookingId: true,
-            paymentRecordId: true,
-            depositoryBank: true,
-            transactionRef: true,
-            paymentDate: true,
-            amount: true,
-            paymentKind: true,
-            status: true,
-            verifiedByAdminId: true,
-            verifiedAt: true,
-            rejectionReason: true,
-            slipNumber: true,
-            slipNumberFormatVersion: true,
-            verificationToken: true,
-            qrTarget: true,
-            securityHash: true,
-            uploadedAt: true,
-            replacesReceiptId: true,
-            issuedByNameSnapshot: true,
-            customer: {
-              select: {
-                id: true,
-                fullName: true,
-                membershipNo: true,
-                phone: true,
-                cnic: true,
-                strikeCount: true,
-                fatherOrHusbandName: true,
-              },
-            },
-          },
-          orderBy: { uploadedAt: 'desc' },
-        }),
-      ]);
+      const rows = await tx.$queryRaw<Array<{
+        totalCount: number | bigint;
+        id: string | null;
+        customerId: string | null;
+        bookingId: string | null;
+        paymentRecordId: string | null;
+        depositoryBank: string | null;
+        transactionRef: string | null;
+        paymentDate: Date | string | null;
+        amount: any;
+        paymentKind: any;
+        status: any;
+        verifiedByAdminId: string | null;
+        verifiedAt: Date | string | null;
+        rejectionReason: string | null;
+        slipNumber: string | null;
+        slipNumberFormatVersion: number | null;
+        verificationToken: string | null;
+        qrTarget: string | null;
+        securityHash: string | null;
+        uploadedAt: Date | string | null;
+        replacesReceiptId: string | null;
+        issuedByNameSnapshot: string | null;
+        hasPhoto: boolean | null;
+        customerFullName: string | null;
+        customerMembershipNo: string | null;
+        customerPhone: string | null;
+        customerCnic: string | null;
+        customerFatherOrHusbandName: string | null;
+        customerStrikeCount: number | null;
+        bookingPaymentType: any;
+        plotId: string | null;
+        plotNumber: string | null;
+        plotSize: string | null;
+        plotCategory: string | null;
+        blockName: string | null;
+        paymentRecordFeeType: string | null;
+        paymentRecordInstallmentNumber: number | null;
+        adminFullName: string | null;
+        adminUsername: string | null;
+      }>>`
+        WITH filtered AS (
+          SELECT
+            r.id,
+            r."customerId",
+            r."bookingId",
+            r."paymentRecordId",
+            r."depositoryBank",
+            r."transactionRef",
+            r."paymentDate",
+            r.amount,
+            r."paymentKind",
+            r.status,
+            r."verifiedByAdminId",
+            r."verifiedAt",
+            r."rejectionReason",
+            r."slipNumber",
+            r."slipNumberFormatVersion",
+            r."verificationToken",
+            r."qrTarget",
+            r."securityHash",
+            r."uploadedAt",
+            r."replacesReceiptId",
+            r."issuedByNameSnapshot",
+            (pg_column_size(r."receiptFileUrl") > 1) AS "hasPhoto",
+            c."fullName" AS "customerFullName",
+            c."membershipNo" AS "customerMembershipNo",
+            c.phone AS "customerPhone",
+            c.cnic AS "customerCnic",
+            c."fatherOrHusbandName" AS "customerFatherOrHusbandName",
+            c."strikeCount" AS "customerStrikeCount",
+            bk."paymentType" AS "bookingPaymentType",
+            p.id AS "plotId",
+            p."plotNumber",
+            p.size AS "plotSize",
+            p.category AS "plotCategory",
+            COALESCE(
+              NULLIF(TRIM(b.name), ''),
+              NULLIF(TRIM(p."blockId"), ''),
+              ''
+            ) AS "blockName",
+            pr."feeType" AS "paymentRecordFeeType",
+            pr."installmentNumber" AS "paymentRecordInstallmentNumber",
+            u."fullName" AS "adminFullName",
+            u.username AS "adminUsername"
+          FROM "ReceiptSubmission" r
+          LEFT JOIN "Customer" c ON c.id = r."customerId"
+          LEFT JOIN "Booking" bk ON bk.id = r."bookingId"
+          LEFT JOIN "Plot" p ON p.id = bk."plotId"
+          LEFT JOIN "Block" b ON b.id = p."blockId"
+          LEFT JOIN "PaymentRecord" pr ON pr.id = r."paymentRecordId"
+          LEFT JOIN "AdminUser" u ON u.id = r."verifiedByAdminId"
+          ${whereClause}
+        ),
+        meta AS (
+          SELECT count(*)::int AS "totalCount" FROM filtered
+        ),
+        page AS (
+          SELECT * FROM filtered
+          ORDER BY "uploadedAt" DESC
+          LIMIT ${take} OFFSET ${skip}
+        )
+        SELECT
+          m."totalCount",
+          p.*
+        FROM meta m
+        LEFT JOIN page p ON true;
+      `;
 
-      total = totalCount;
-      if (totalCount === 0 || receipts.length === 0) {
+      total = rows.length > 0 ? Number(rows[0].totalCount || 0) : 0;
+      const hasRecords = rows.length > 0 && rows[0].id !== null && rows[0].id !== undefined;
+      if (!hasRecords) {
         return [];
       }
 
-      const adminIds = [...new Set(receipts.map((r) => r.verifiedByAdminId).filter(Boolean))] as string[];
-      const bookingIds = [...new Set(receipts.map((r) => r.bookingId).filter(Boolean))] as string[];
-      const paymentRecordIds = [...new Set(receipts.map((r) => r.paymentRecordId).filter(Boolean) as string[])];
-      const receiptIds = receipts.map((r) => r.id);
-
-      const [admins, bookings, paymentRecords, photos] = await Promise.all([
-        adminIds.length > 0
-          ? tx.adminUser.findMany({
-              where: { id: { in: adminIds } },
-              select: { id: true, fullName: true, username: true },
-            })
-          : Promise.resolve([]),
-        bookingIds.length > 0
-          ? tx.booking.findMany({
-              where: { id: { in: bookingIds } },
-              select: {
-                id: true,
-                paymentType: true,
-                plot: {
-                  select: {
-                    id: true,
-                    plotNumber: true,
-                    size: true,
-                    category: true,
-                    blockId: true,
-                    block: {
-                      select: { name: true },
-                    },
-                  },
-                },
-              },
-            })
-          : Promise.resolve([]),
-        paymentRecordIds.length > 0
-          ? tx.paymentRecord.findMany({
-              where: { id: { in: paymentRecordIds } },
-              select: {
-                id: true,
-                feeType: true,
-                installmentNumber: true,
-              },
-            })
-          : Promise.resolve([]),
-        receiptIds.length > 0
-          ? tx.$queryRaw<Array<{ id: string; hasPhoto: boolean }>>`
-              SELECT id, (pg_column_size("receiptFileUrl") > 1) AS "hasPhoto"
-              FROM "ReceiptSubmission"
-              WHERE id IN (${Prisma.join(receiptIds)})
-            `
-          : Promise.resolve([]),
-      ]);
-
-      const adminMap = new Map<string, { fullName: string; username: string }>(admins.map((a) => [a.id, a]));
-      const bookingMap = new Map(bookings.map((b) => [b.id, b]));
-      const paymentRecordMap = new Map(paymentRecords.map((p) => [p.id, p]));
-      const photoMap = new Map((photos as any[]).map((p) => [p.id, Boolean(p.hasPhoto)]));
-
-      return receipts.map((r) => {
-        const booking = bookingMap.get(r.bookingId);
-        const paymentRecord = r.paymentRecordId ? paymentRecordMap.get(r.paymentRecordId) : null;
-        const plotNumber = booking?.plot?.plotNumber || '';
-        const blockName = booking?.plot?.block?.name || booking?.plot?.blockId || '';
+      return rows.map((r) => {
+        const plotNumber = r.plotNumber || '';
+        const blockName = r.blockName || '';
 
         const verifiedOfficerName =
           r.issuedByNameSnapshot && r.issuedByNameSnapshot.trim()
             ? r.issuedByNameSnapshot.trim()
             : r.verifiedByAdminId
-            ? (adminMap.get(r.verifiedByAdminId)?.fullName || adminMap.get(r.verifiedByAdminId)?.username || null)
+            ? (r.adminFullName || r.adminUsername || null)
             : null;
 
         return {
-          ...r,
-          verifiedByAdminName: verifiedOfficerName,
-          hasPhoto: photoMap.get(r.id) ?? false,
+          id: r.id,
+          customerId: r.customerId,
+          bookingId: r.bookingId,
+          paymentRecordId: r.paymentRecordId,
+          depositoryBank: r.depositoryBank,
+          transactionRef: r.transactionRef,
           paymentDate: r.paymentDate ? (r.paymentDate instanceof Date ? r.paymentDate.toISOString().split('T')[0] : String(r.paymentDate).split('T')[0]) : null,
-          customerName: r.customer?.fullName || '',
-          membershipNo: r.customer?.membershipNo || '',
-          customerPhone: r.customer?.phone,
-          customerCnic: r.customer?.cnic,
-          fatherOrHusbandName: r.customer?.fatherOrHusbandName || '',
-          customerStrikeCount: r.customer?.strikeCount || 0,
-          customerStrikeHistory: [],
-          plotId: booking?.plot?.id,
-          plotNumber,
-          blockName,
-          plotSize: booking?.plot?.size || '',
-          plotCategory: booking?.plot?.category || '',
-          feeType: paymentRecord?.feeType || '',
-          paymentType: booking?.paymentType,
-          installmentNumber: paymentRecord?.installmentNumber,
+          amount: r.amount,
+          paymentKind: r.paymentKind,
+          status: r.status,
+          verifiedByAdminId: r.verifiedByAdminId,
+          verifiedAt: r.verifiedAt,
+          rejectionReason: r.rejectionReason,
+          slipNumber: r.slipNumber,
+          slipNumberFormatVersion: r.slipNumberFormatVersion,
           verificationToken: r.verificationToken ?? null,
           qrTarget: r.qrTarget ?? null,
+          securityHash: r.securityHash,
+          uploadedAt: r.uploadedAt,
+          replacesReceiptId: r.replacesReceiptId,
+          issuedByNameSnapshot: r.issuedByNameSnapshot,
+          customer: r.customerId ? {
+            id: r.customerId,
+            fullName: r.customerFullName,
+            membershipNo: r.customerMembershipNo,
+            phone: r.customerPhone,
+            cnic: r.customerCnic,
+            strikeCount: r.customerStrikeCount,
+            fatherOrHusbandName: r.customerFatherOrHusbandName,
+          } : null,
+          verifiedByAdminName: verifiedOfficerName,
+          hasPhoto: Boolean(r.hasPhoto),
+          customerName: r.customerFullName || '',
+          membershipNo: r.customerMembershipNo || '',
+          customerPhone: r.customerPhone,
+          customerCnic: r.customerCnic,
+          fatherOrHusbandName: r.customerFatherOrHusbandName || '',
+          customerStrikeCount: r.customerStrikeCount || 0,
+          customerStrikeHistory: [],
+          plotId: r.plotId,
+          plotNumber,
+          blockName,
+          plotSize: r.plotSize || '',
+          plotCategory: r.plotCategory || '',
+          feeType: r.paymentRecordFeeType || '',
+          paymentType: r.bookingPaymentType,
+          installmentNumber: r.paymentRecordInstallmentNumber,
           slip: r.slipNumber ? {
             slipNumber: r.slipNumber,
             securityHash: r.securityHash,
@@ -1275,7 +1317,7 @@ export class ReceiptsService {
         const signed = await this.storageService.generateSignedViewUrl({
           bucket: 'receipts',
           key: cleanKey,
-        });
+        }, session);
         if (signed?.viewUrl) {
           viewUrl = signed.viewUrl;
         }

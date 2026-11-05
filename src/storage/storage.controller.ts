@@ -21,8 +21,11 @@ export class StorageController {
 
   @Get('signed-view-url')
   @UseGuards(JwtAuthGuard)
-  async getSignedViewUrl(@Query() query: SignedViewUrlDto) {
-    const result = await this.storageService.generateSignedViewUrl(query);
+  async getSignedViewUrl(
+    @Query() query: SignedViewUrlDto,
+    @CurrentSession() session: any,
+  ) {
+    const result = await this.storageService.generateSignedViewUrl(query, session);
     return result;
   }
 

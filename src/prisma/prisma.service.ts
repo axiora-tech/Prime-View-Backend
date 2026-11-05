@@ -81,6 +81,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   }
 
   async onModuleInit() {
+    if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DB_RLS_ROLE_SWITCH !== 'true') {
+      throw new Error(
+        '[FATAL SECURITY ERROR] PrismaService refuses to initialize in production without ENABLE_DB_RLS_ROLE_SWITCH="true".',
+      );
+    }
     let attempts = 0;
     const maxAttempts = 3;
     while (attempts < maxAttempts) {
@@ -116,6 +121,9 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
 
     return this.$transaction(
       async (tx) => {
+        if (process.env.ENABLE_DB_RLS_ROLE_SWITCH === 'true') {
+          await tx.$executeRawUnsafe(`SET LOCAL ROLE app_user;`);
+        }
         await tx.$executeRaw`
           SELECT set_config('app.current_role', ${session.role}, true),
                  set_config('app.current_admin_id', COALESCE(${session.adminId}, ''), true),

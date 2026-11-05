@@ -216,9 +216,9 @@ export class CustomersService {
   }
 
   async findAll(session: any, query: { page: number, pageSize: number, search?: string, status?: string }) {
-    let whereClause: any = {};
+    const andConditions: any[] = [];
     if (session.role !== 'super_admin') {
-      whereClause = {
+      andConditions.push({
         bookings: {
           some: {
             plot: {
@@ -226,43 +226,51 @@ export class CustomersService {
             },
           },
         },
-      };
+      });
     }
 
     if (query.status && query.status !== 'all') {
       switch (query.status.toLowerCase()) {
         case 'needs_registration':
-          whereClause.registrationStatus = 'minimal';
+          andConditions.push({ registrationStatus: 'minimal' });
           break;
         case 'active':
-          whereClause.accountStatus = 'active';
-          whereClause.registrationStatus = 'complete';
+          andConditions.push({
+            accountStatus: 'active',
+            registrationStatus: 'complete',
+          });
           break;
         case 'suspended':
-          whereClause.accountStatus = 'suspended';
+          andConditions.push({ accountStatus: 'suspended' });
           break;
         case 'strikes':
-          whereClause.OR = [
-            { strikeCount: { gt: 0 } },
-            { strikes: { some: {} } },
-          ];
+          andConditions.push({
+            OR: [
+              { strikeCount: { gt: 0 } },
+              { strikes: { some: {} } },
+            ],
+          });
           break;
       }
     }
 
     if (query.search) {
       const s = query.search;
-      whereClause.OR = [
-        { id: s },
-        { fullName: { contains: s, mode: 'insensitive' } },
-        { membershipNo: { contains: s, mode: 'insensitive' } },
-        { cnic: { contains: s, mode: 'insensitive' } },
-        { phone: { contains: s, mode: 'insensitive' } },
-        { email: { contains: s, mode: 'insensitive' } },
-        { bookings: { some: { plot: { plotNumber: { contains: s, mode: 'insensitive' } } } } },
-        { bookings: { some: { plot: { blockId: { contains: s, mode: 'insensitive' } } } } }
-      ];
+      andConditions.push({
+        OR: [
+          { id: s },
+          { fullName: { contains: s, mode: 'insensitive' } },
+          { membershipNo: { contains: s, mode: 'insensitive' } },
+          { cnic: { contains: s, mode: 'insensitive' } },
+          { phone: { contains: s, mode: 'insensitive' } },
+          { email: { contains: s, mode: 'insensitive' } },
+          { bookings: { some: { plot: { plotNumber: { contains: s, mode: 'insensitive' } } } } },
+          { bookings: { some: { plot: { blockId: { contains: s, mode: 'insensitive' } } } } },
+        ],
+      });
     }
+
+    const whereClause: any = andConditions.length > 0 ? { AND: andConditions } : {};
 
     const { page, pageSize } = query;
     const skip = (page - 1) * pageSize;
@@ -698,6 +706,13 @@ export class CustomersService {
    * Creates Customer (minimal, credentialsPending: true) + Booking + flips Plot to booked in 1 atomic transaction.
    */
   async searchForPicker(session: any, query: string) {
+    if (!session || session.role === 'customer' || (session.role !== 'super_admin' && session.role !== 'sub_admin')) {
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Members cannot access administrative customer search.',
+      });
+    }
+
     const isSuper = session.role === 'super_admin';
     const canAccess = Boolean(
       session.permissions?.can_book ||
@@ -710,13 +725,6 @@ export class CustomersService {
       throw new ForbiddenException({
         error: 'FORBIDDEN',
         message: 'You do not have permission to access customer search.',
-      });
-    }
-
-    if (session.role === 'customer') {
-      throw new ForbiddenException({
-        error: 'FORBIDDEN',
-        message: 'Members cannot access administrative customer search.',
       });
     }
 
@@ -752,18 +760,6 @@ export class CustomersService {
 
     const whereClause: any = {
       OR: orConditions,
-      ...(!isSuper
-        ? {
-            bookings: {
-              some: {
-                status: { notIn: ['cancelled', 'released', 'void'] },
-                plot: {
-                  blockId: { in: session.assignedBlocks || [] },
-                },
-              },
-            },
-          }
-        : {}),
     };
 
     return await this.prisma.withScopedSession(session, async (tx) => {
@@ -788,7 +784,6 @@ export class CustomersService {
               bookings: {
                 where: {
                   status: { notIn: ['cancelled', 'released', 'void'] },
-                  ...(!isSuper ? { plot: { blockId: { in: session.assignedBlocks || [] } } } : {}),
                 },
               },
             },
@@ -820,6 +815,13 @@ export class CustomersService {
     session: any,
     query: { cnic?: string; phone?: string; name?: string },
   ) {
+    if (!session || (session.role !== 'super_admin' && session.role !== 'sub_admin')) {
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Members cannot access administrative customer matching.',
+      });
+    }
+
     const rawCnic = query.cnic ? query.cnic.trim() : '';
     const rawPhone = query.phone ? query.phone.trim() : '';
     const rawName = query.name ? query.name.trim() : '';
@@ -1963,17 +1965,7 @@ export class CustomersService {
       }
       // Note: cnicCopyUrl CustomerDocument creation deprecated to enforce Applicant-Photo only compliance
 
-      // 8. Delete prior PLOT_BOOKED audits for this booking and write one unified PLOT_BOOKED audit
-      await tx.auditEntry.deleteMany({
-        where: {
-          action: 'PLOT_BOOKED',
-          OR: [
-            { entityId: booking.id },
-            { newValue: { path: ['bookingId'], equals: booking.id } },
-          ],
-        },
-      });
-
+      // 8. Record unified PLOT_BOOKED audit event
       await tx.auditEntry.create({
         data: {
           actorId: session.adminId || session.username,
@@ -2068,9 +2060,11 @@ export class CustomersService {
     // Re-use existing customer if customerId provided OR CNIC already belongs to an existing customer
     let existingCustomer: any = null;
     if (dto.customerId) {
-      existingCustomer = await this.prisma.customer.findUnique({
-        where: { id: dto.customerId },
-        include: { bookings: true },
+      existingCustomer = await this.prisma.withScopedSession(session, async (tx) => {
+        return tx.customer.findUnique({
+          where: { id: dto.customerId },
+          include: { bookings: true },
+        });
       });
       if (!existingCustomer) {
         throw new NotFoundException({
@@ -2080,11 +2074,13 @@ export class CustomersService {
       }
     } else if (cleanCnic) {
       const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
-      existingCustomer = await this.prisma.customer.findFirst({
-        where: {
-          OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
-        },
-        include: { bookings: true },
+      existingCustomer = await this.prisma.withScopedSession(session, async (tx) => {
+        return tx.customer.findFirst({
+          where: {
+            OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
+          },
+          include: { bookings: true },
+        });
       });
     }
 
@@ -2465,7 +2461,9 @@ export class CustomersService {
       });
     }
 
-    const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
+    const customer = await this.prisma.withScopedSession(session, async (tx) => {
+      return tx.customer.findUnique({ where: { id: customerId } });
+    });
 
     if (!customer) {
       throw new NotFoundException({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer record not found.' });
@@ -3863,23 +3861,13 @@ export class CustomersService {
       ];
       await tx.societyDocument.createMany({ data: docsToCreate });
 
-      // 6. Delete prior PLOT_BOOKED audits for this booking and write one unified PLOT_BOOKED audit
-      await tx.auditEntry.deleteMany({
-        where: {
-          action: 'PLOT_BOOKED',
-          OR: [
-            { entityId: booking.id },
-            { newValue: { path: ['bookingId'], equals: booking.id } },
-          ],
-        },
-      });
-
+      // 6. Record immutable PAYMENT_PLAN_ASSIGNED audit event (preserves original PLOT_BOOKED minimal booking audit)
       await tx.auditEntry.create({
         data: {
           actorId: session.adminId || session.username,
           actorName: session.fullName || session.username,
           actorRole: session.role,
-          action: 'PLOT_BOOKED',
+          action: 'PAYMENT_PLAN_ASSIGNED',
           entityType: 'booking',
           entityId: booking.id,
           details: `Booking for Plot ${plot.plotNumber} assigned payment plan (${pType}) with sale price PKR ${effectivePrice.toLocaleString()} for Member ${customer.fullName} (${customer.membershipNo})`,
