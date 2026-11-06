@@ -75,6 +75,8 @@ async function bootstrap() {
   const rawFrontendUrl = process.env.FRONTEND_URL ? process.env.FRONTEND_URL.trim().replace(/\/$/, '') : undefined;
   const allowedOrigins = [
     'https://prime-view-livid.vercel.app',
+    'https://primeview.pk',
+    'https://www.primeview.pk',
     rawFrontendUrl,
     !isProd ? 'http://localhost:3000' : undefined,
   ].filter(Boolean) as string[];
