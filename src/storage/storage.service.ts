@@ -40,7 +40,7 @@ export const BUCKET_CONFIGS: Record<string, BucketConfig> = {
     name: 'content-cms',
     isPublic: true,
     maxSizeKb: 10240, // 10 MB
-    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/avif'],
+    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/svg+xml'],
   },
   'public-media': {
     name: 'public-media',
@@ -179,10 +179,10 @@ export class StorageService {
         .replace(/[^a-zA-Z0-9_-]/g, '_')
         .slice(0, 64);
       const section = dto.section === 'events' ? 'events' : 'plans';
-      const purpose = dto.purpose === 'gallery' ? 'gallery' : 'cover';
+      const purpose = dto.purpose === 'gallery' ? 'gallery' : (dto.purpose === 'svg' ? 'svg' : 'cover');
 
       if (section === 'plans') {
-        key = `prime-view/plans/${sanitizedContentId}/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+        key = `prime-view/plans/${sanitizedContentId}/${purpose}/${Date.now()}-${crypto.randomUUID()}.${ext}`;
       } else {
         key = `prime-view/events/${sanitizedContentId}/${purpose}/${Date.now()}-${crypto.randomUUID()}.${ext}`;
       }
@@ -585,10 +585,22 @@ export class StorageService {
       sample.includes('<html') ||
       sample.includes('<script') ||
       sample.includes('<?php') ||
-      sample.includes('<svg') ||
       sample.includes('javascript:')
     ) {
       return { mimeType: 'text/html', isExecutable: true };
+    }
+
+    // Safe SVG vector inspection (allows clean SVGs while rejecting embedded scripts)
+    if (sample.includes('<svg')) {
+      if (
+        sample.includes('<script') ||
+        sample.includes('javascript:') ||
+        sample.includes('onload=') ||
+        sample.includes('onerror=')
+      ) {
+        return { mimeType: 'text/html', isExecutable: true };
+      }
+      return { mimeType: 'image/svg+xml', isExecutable: false };
     }
 
     if (buffer.length >= 3 && buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) {
@@ -654,6 +666,7 @@ export class StorageService {
         jpeg: 'image/jpeg',
         png: 'image/png',
         webp: 'image/webp',
+        svg: 'image/svg+xml',
         pdf: 'application/pdf',
       };
       const keyMime = EXT_TO_MIME[ext];

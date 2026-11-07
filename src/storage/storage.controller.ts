@@ -40,7 +40,7 @@ export class StorageController {
       maxSizeBytes?: number;
       fileContentBase64?: string;
       contentId?: string;
-      purpose?: 'cover' | 'gallery';
+      purpose?: 'cover' | 'gallery' | 'svg';
     },
     @CurrentSession() session: any,
   ) {

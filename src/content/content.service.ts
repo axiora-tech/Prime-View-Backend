@@ -189,6 +189,17 @@ export class ContentService {
       delete next.videoUrl;
     }
 
+    if (typeof next.svgUrl === 'string') {
+      const normalized = normalizeImagePath(next.svgUrl);
+      if (normalized) {
+        next.svgUrl = normalized;
+      } else {
+        delete next.svgUrl;
+      }
+    } else if (next.svgUrl === null || next.svgUrl === undefined || next.svgUrl === '') {
+      delete next.svgUrl;
+    }
+
     if (Array.isArray(next.galleryImages)) {
       next.galleryImages = next.galleryImages
         .filter((item: any) => typeof item === 'string' && item.trim())
