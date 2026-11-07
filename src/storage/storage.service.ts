@@ -40,7 +40,7 @@ export const BUCKET_CONFIGS: Record<string, BucketConfig> = {
     name: 'content-cms',
     isPublic: true,
     maxSizeKb: 10240, // 10 MB
-    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/svg+xml'],
+    allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/avif'],
   },
   'public-media': {
     name: 'public-media',
@@ -179,7 +179,7 @@ export class StorageService {
         .replace(/[^a-zA-Z0-9_-]/g, '_')
         .slice(0, 64);
       const section = dto.section === 'events' ? 'events' : 'plans';
-      const purpose = dto.purpose === 'gallery' ? 'gallery' : (dto.purpose === 'svg' ? 'svg' : 'cover');
+      const purpose = dto.purpose === 'gallery' ? 'gallery' : 'cover';
 
       if (section === 'plans') {
         key = `prime-view/plans/${sanitizedContentId}/${purpose}/${Date.now()}-${crypto.randomUUID()}.${ext}`;
@@ -200,11 +200,17 @@ export class StorageService {
         : dto.bucket;
 
     // Determine public delivery base URL (never private S3 API endpoint)
-    const publicDeliveryBase = (
+    let publicDeliveryBase = (
       process.env.CLOUDFLARE_R2_PUBLIC_BASE_URL ||
       process.env.R2_PUBLIC_URL ||
       ''
     ).replace(/\/+$/, '');
+
+    // Prevent raw 32-hex Account ID or invalid protocol from breaking image URLs
+    if (publicDeliveryBase && (/^[a-f0-9]{32}$/i.test(publicDeliveryBase) || !/^https?:\/\//i.test(publicDeliveryBase))) {
+      this.logger.warn(`Configured public delivery base (${publicDeliveryBase}) is not a valid HTTP/HTTPS URL. Using direct storage endpoint.`);
+      publicDeliveryBase = '';
+    }
 
     // ── 1. Cloudflare R2 Direct Presigned PUT (Exclusively for Event CMS Images) ──
     if (this.s3Client && dto.bucket === 'content-cms') {
@@ -221,7 +227,7 @@ export class StorageService {
 
         const fileUrl = publicDeliveryBase
           ? `${publicDeliveryBase}/${key}`
-          : `${this.supabaseUrl}/storage/v1/object/public/${dto.bucket}/${key}`;
+          : `/storage/file/${key}`;
 
         return {
           ok: true,
@@ -585,22 +591,10 @@ export class StorageService {
       sample.includes('<html') ||
       sample.includes('<script') ||
       sample.includes('<?php') ||
+      sample.includes('<svg') ||
       sample.includes('javascript:')
     ) {
       return { mimeType: 'text/html', isExecutable: true };
-    }
-
-    // Safe SVG vector inspection (allows clean SVGs while rejecting embedded scripts)
-    if (sample.includes('<svg')) {
-      if (
-        sample.includes('<script') ||
-        sample.includes('javascript:') ||
-        sample.includes('onload=') ||
-        sample.includes('onerror=')
-      ) {
-        return { mimeType: 'text/html', isExecutable: true };
-      }
-      return { mimeType: 'image/svg+xml', isExecutable: false };
     }
 
     if (buffer.length >= 3 && buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) {
@@ -666,7 +660,6 @@ export class StorageService {
         jpeg: 'image/jpeg',
         png: 'image/png',
         webp: 'image/webp',
-        svg: 'image/svg+xml',
         pdf: 'application/pdf',
       };
       const keyMime = EXT_TO_MIME[ext];
@@ -870,5 +863,56 @@ export class StorageService {
       this.logger.warn(`Failed to clean up rejected object ${bucket}/${key}: ${err.message}`);
     }
     return false;
+  }
+
+  /**
+   * Public file streaming proxy for CMS uploaded assets (Doc 10 §6)
+   * Streams objects from the public prime-view prefix in R2 with caching headers.
+   */
+  async streamPublicFile(rawKey: string, res: any): Promise<void> {
+    if (!rawKey) {
+      throw new BadRequestException('KEY_REQUIRED');
+    }
+    let cleanKey = rawKey.replace(/^\/+/, '');
+    cleanKey = cleanKey.replace(/^[a-f0-9]{32}\//i, '');
+
+    if (cleanKey.includes('..') || cleanKey.includes('\\')) {
+      throw new BadRequestException('PATH_TRAVERSAL_DETECTED');
+    }
+
+    if (!cleanKey.startsWith('prime-view/')) {
+      throw new ForbiddenException('ACCESS_DENIED: Only public prime-view assets are available.');
+    }
+
+    const r2Bucket = process.env.CLOUDFLARE_R2_BUCKET_NAME || process.env.R2_BUCKET_NAME || 'prime-view-uploads';
+
+    if (!this.s3Client) {
+      throw new NotFoundException('STORAGE_NOT_CONFIGURED');
+    }
+
+    try {
+      const getRes = await this.s3Client.send(
+        new GetObjectCommand({
+          Bucket: r2Bucket,
+          Key: cleanKey,
+        }),
+      );
+
+      const contentType = getRes.ContentType || 'image/webp';
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      if (getRes.ContentLength) {
+        res.setHeader('Content-Length', getRes.ContentLength);
+      }
+
+      const bodyStream = getRes.Body as Readable;
+      bodyStream.pipe(res);
+    } catch (err: any) {
+      if (err.name === 'NoSuchKey' || err.$metadata?.httpStatusCode === 404) {
+        throw new NotFoundException('FILE_NOT_FOUND');
+      }
+      this.logger.error(`Failed to stream public file ${cleanKey}: ${err.message}`);
+      throw new NotFoundException('FILE_NOT_FOUND');
+    }
   }
 }

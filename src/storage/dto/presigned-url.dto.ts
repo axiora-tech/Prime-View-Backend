@@ -28,6 +28,6 @@ export class PresignedUrlDto {
 
   @IsOptional()
   @IsString()
-  @IsIn(['cover', 'gallery', 'svg'])
-  purpose?: 'cover' | 'gallery' | 'svg';
+  @IsIn(['cover', 'gallery'])
+  purpose?: 'cover' | 'gallery';
 }

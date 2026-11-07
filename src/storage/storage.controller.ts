@@ -1,13 +1,24 @@
-import { Controller, Post, Get, Body, Query, UseGuards, ForbiddenException } from '@nestjs/common';
+import { Controller, Post, Get, Body, Query, Param, Res, UseGuards, ForbiddenException } from '@nestjs/common';
+import { Response } from 'express';
 import { StorageService } from './storage.service';
 import { PresignedUrlDto } from './dto/presigned-url.dto';
 import { SignedViewUrlDto } from './dto/signed-view-url.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { Public } from '../auth/decorators/public.decorator';
 import { CurrentSession } from '../common/decorators/current-session.decorator';
 
 @Controller('storage')
 export class StorageController {
   constructor(private readonly storageService: StorageService) {}
+
+  @Get('file/:key(*)')
+  @Public()
+  async getPublicFile(
+    @Param('key') key: string,
+    @Res() res: Response,
+  ) {
+    await this.storageService.streamPublicFile(key, res);
+  }
 
   @Post('presigned-url')
   @UseGuards(JwtAuthGuard)
@@ -40,7 +51,7 @@ export class StorageController {
       maxSizeBytes?: number;
       fileContentBase64?: string;
       contentId?: string;
-      purpose?: 'cover' | 'gallery' | 'svg';
+      purpose?: 'cover' | 'gallery';
     },
     @CurrentSession() session: any,
   ) {

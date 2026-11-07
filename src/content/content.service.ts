@@ -189,17 +189,6 @@ export class ContentService {
       delete next.videoUrl;
     }
 
-    if (typeof next.svgUrl === 'string') {
-      const normalized = normalizeImagePath(next.svgUrl);
-      if (normalized) {
-        next.svgUrl = normalized;
-      } else {
-        delete next.svgUrl;
-      }
-    } else if (next.svgUrl === null || next.svgUrl === undefined || next.svgUrl === '') {
-      delete next.svgUrl;
-    }
-
     if (Array.isArray(next.galleryImages)) {
       next.galleryImages = next.galleryImages
         .filter((item: any) => typeof item === 'string' && item.trim())
@@ -209,6 +198,22 @@ export class ContentService {
     } else if (next.galleryImages === null || next.galleryImages === undefined) {
       delete next.galleryImages;
     }
+
+    if (next.imageAdjustment && typeof next.imageAdjustment === 'object') {
+      const zoom = typeof next.imageAdjustment.zoom === 'number' && !isNaN(next.imageAdjustment.zoom)
+        ? Math.min(Math.max(Number(next.imageAdjustment.zoom), 0.5), 5)
+        : 1;
+      const x = typeof next.imageAdjustment.x === 'number' && !isNaN(next.imageAdjustment.x)
+        ? Math.min(Math.max(Number(next.imageAdjustment.x), -100), 100)
+        : 0;
+      const y = typeof next.imageAdjustment.y === 'number' && !isNaN(next.imageAdjustment.y)
+        ? Math.min(Math.max(Number(next.imageAdjustment.y), -100), 100)
+        : 0;
+      next.imageAdjustment = { zoom, x, y };
+    } else if (next.imageAdjustment === null || next.imageAdjustment === undefined) {
+      delete next.imageAdjustment;
+    }
+
     return next;
   }
 
