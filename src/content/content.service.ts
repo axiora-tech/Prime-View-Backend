@@ -199,6 +199,25 @@ export class ContentService {
       delete next.galleryImages;
     }
 
+    const sanitizeCrop = (crop: any): any => {
+      if (!crop || typeof crop !== 'object') return undefined;
+      const x = typeof crop.x === 'number' && !isNaN(crop.x) ? Math.min(Math.max(crop.x, 0), 100) : 0;
+      const y = typeof crop.y === 'number' && !isNaN(crop.y) ? Math.min(Math.max(crop.y, 0), 100) : 0;
+      const width = typeof crop.width === 'number' && !isNaN(crop.width) ? Math.min(Math.max(crop.width, 1), 100) : 100;
+      const height = typeof crop.height === 'number' && !isNaN(crop.height) ? Math.min(Math.max(crop.height, 1), 100) : 100;
+      const naturalWidth = typeof crop.naturalWidth === 'number' && !isNaN(crop.naturalWidth) ? Math.round(crop.naturalWidth) : undefined;
+      const naturalHeight = typeof crop.naturalHeight === 'number' && !isNaN(crop.naturalHeight) ? Math.round(crop.naturalHeight) : undefined;
+      return {
+        x: Number(x.toFixed(4)),
+        y: Number(y.toFixed(4)),
+        width: Number(width.toFixed(4)),
+        height: Number(height.toFixed(4)),
+        ...(naturalWidth ? { naturalWidth } : {}),
+        ...(naturalHeight ? { naturalHeight } : {}),
+        aspectRatio: '16:9',
+      };
+    };
+
     if (next.imageAdjustment && typeof next.imageAdjustment === 'object') {
       const zoom = typeof next.imageAdjustment.zoom === 'number' && !isNaN(next.imageAdjustment.zoom)
         ? Math.min(Math.max(Number(next.imageAdjustment.zoom), 0.5), 5)
@@ -209,13 +228,18 @@ export class ContentService {
       const y = typeof next.imageAdjustment.y === 'number' && !isNaN(next.imageAdjustment.y)
         ? Math.min(Math.max(Number(next.imageAdjustment.y), -100), 100)
         : 0;
-      next.imageAdjustment = { zoom, x, y };
+      const adjObj: any = { zoom, x, y };
+      if (next.imageAdjustment.crop && typeof next.imageAdjustment.crop === 'object') {
+        const c = sanitizeCrop(next.imageAdjustment.crop);
+        if (c) adjObj.crop = c;
+      }
+      next.imageAdjustment = adjObj;
     } else if (next.imageAdjustment === null || next.imageAdjustment === undefined) {
       delete next.imageAdjustment;
     }
 
     if (next.galleryAdjustments && typeof next.galleryAdjustments === 'object' && !Array.isArray(next.galleryAdjustments)) {
-      const sanitized: Record<string, { zoom: number; x: number; y: number }> = {};
+      const sanitized: Record<string, any> = {};
       const validImages = Array.isArray(next.galleryImages) ? new Set(next.galleryImages) : new Set();
       for (const [imgKey, adj] of Object.entries(next.galleryAdjustments)) {
         if (typeof imgKey === 'string' && imgKey.trim() && adj && typeof adj === 'object') {
@@ -230,7 +254,12 @@ export class ContentService {
             const y = typeof (adj as any).y === 'number' && !isNaN((adj as any).y)
               ? Math.min(Math.max(Number((adj as any).y), -100), 100)
               : 0;
-            sanitized[normKey] = { zoom, x, y };
+            const adjObj: any = { zoom, x, y };
+            if ((adj as any).crop && typeof (adj as any).crop === 'object') {
+              const c = sanitizeCrop((adj as any).crop);
+              if (c) adjObj.crop = c;
+            }
+            sanitized[normKey] = adjObj;
           }
         }
       }
