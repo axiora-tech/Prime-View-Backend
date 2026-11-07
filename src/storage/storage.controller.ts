@@ -11,13 +11,14 @@ import { CurrentSession } from '../common/decorators/current-session.decorator';
 export class StorageController {
   constructor(private readonly storageService: StorageService) {}
 
-  @Get('file/:key(*)')
+  @Get('file/*key')
   @Public()
   async getPublicFile(
-    @Param('key') key: string,
+    @Param('key') key: string | string[],
     @Res() res: Response,
   ) {
-    await this.storageService.streamPublicFile(key, res);
+    const rawKey = Array.isArray(key) ? key.join('/') : (typeof key === 'string' ? key : '');
+    await this.storageService.streamPublicFile(rawKey, res);
   }
 
   @Post('presigned-url')
