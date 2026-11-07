@@ -207,6 +207,7 @@ export class ContentService {
       const height = typeof crop.height === 'number' && !isNaN(crop.height) ? Math.min(Math.max(crop.height, 1), 100) : 100;
       const naturalWidth = typeof crop.naturalWidth === 'number' && !isNaN(crop.naturalWidth) ? Math.round(crop.naturalWidth) : undefined;
       const naturalHeight = typeof crop.naturalHeight === 'number' && !isNaN(crop.naturalHeight) ? Math.round(crop.naturalHeight) : undefined;
+      const aspectRatio = crop.aspectRatio === '16:9' ? '16:9' : '3:2';
       return {
         x: Number(x.toFixed(4)),
         y: Number(y.toFixed(4)),
@@ -214,7 +215,7 @@ export class ContentService {
         height: Number(height.toFixed(4)),
         ...(naturalWidth ? { naturalWidth } : {}),
         ...(naturalHeight ? { naturalHeight } : {}),
-        aspectRatio: '16:9',
+        aspectRatio,
       };
     };
 
