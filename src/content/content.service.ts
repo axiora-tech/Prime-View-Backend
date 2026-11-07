@@ -214,6 +214,35 @@ export class ContentService {
       delete next.imageAdjustment;
     }
 
+    if (next.galleryAdjustments && typeof next.galleryAdjustments === 'object' && !Array.isArray(next.galleryAdjustments)) {
+      const sanitized: Record<string, { zoom: number; x: number; y: number }> = {};
+      const validImages = Array.isArray(next.galleryImages) ? new Set(next.galleryImages) : new Set();
+      for (const [imgKey, adj] of Object.entries(next.galleryAdjustments)) {
+        if (typeof imgKey === 'string' && imgKey.trim() && adj && typeof adj === 'object') {
+          const normKey = normalizeImagePath(imgKey.trim());
+          if (validImages.size === 0 || validImages.has(normKey) || validImages.has(imgKey)) {
+            const zoom = typeof (adj as any).zoom === 'number' && !isNaN((adj as any).zoom)
+              ? Math.min(Math.max(Number((adj as any).zoom), 0.5), 5)
+              : 1;
+            const x = typeof (adj as any).x === 'number' && !isNaN((adj as any).x)
+              ? Math.min(Math.max(Number((adj as any).x), -100), 100)
+              : 0;
+            const y = typeof (adj as any).y === 'number' && !isNaN((adj as any).y)
+              ? Math.min(Math.max(Number((adj as any).y), -100), 100)
+              : 0;
+            sanitized[normKey] = { zoom, x, y };
+          }
+        }
+      }
+      if (Object.keys(sanitized).length > 0) {
+        next.galleryAdjustments = sanitized;
+      } else {
+        delete next.galleryAdjustments;
+      }
+    } else if (next.galleryAdjustments === null || next.galleryAdjustments === undefined) {
+      delete next.galleryAdjustments;
+    }
+
     return next;
   }
 
