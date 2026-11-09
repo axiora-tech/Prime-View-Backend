@@ -6,6 +6,7 @@ import { AuthController } from './auth.controller';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { PermissionScopeGuard } from './guards/permission-scope.guard';
 import { JwtStrategy } from './jwt.strategy';
+import { TurnstileService } from './turnstile.service';
 
 @Global()
 @Module({
@@ -16,8 +17,8 @@ import { JwtStrategy } from './jwt.strategy';
       signOptions: { expiresIn: '1d' },
     }),
   ],
-  providers: [AuthService, JwtStrategy, JwtAuthGuard, PermissionScopeGuard],
+  providers: [AuthService, JwtStrategy, JwtAuthGuard, PermissionScopeGuard, TurnstileService],
   controllers: [AuthController],
-  exports: [AuthService, PassportModule, JwtModule, JwtAuthGuard, PermissionScopeGuard],
+  exports: [AuthService, PassportModule, JwtModule, JwtAuthGuard, PermissionScopeGuard, TurnstileService],
 })
 export class AuthModule {}

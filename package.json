@@ -9,7 +9,8 @@
     "start:dev": "nest start --watch",
     "start:prod": "node dist/main.js",
     "seed:prod": "ts-node prisma/seed-production.ts",
-    "test": "ts-node --transpile-only test/rate-limiter.test.ts"
+    "test": "ts-node --transpile-only test/rate-limiter.test.ts",
+    "test:turnstile": "ts-node --transpile-only test/turnstile-verification.test.ts"
   },
   "keywords": [],
   "author": "",

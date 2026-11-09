@@ -1,12 +1,17 @@
-import { Controller, Post, Body, Res } from '@nestjs/common';
+import { Controller, Post, Body, Res, Req } from '@nestjs/common';
 import { AuthService } from './auth.service';
+import { TurnstileService } from './turnstile.service';
+import { MemberLoginDto } from './dto/member-login.dto';
 import { Throttle } from '@nestjs/throttler';
 import { AddressOnlyThrottle } from '../common/decorators/address-only-throttle.decorator';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly turnstileService: TurnstileService,
+  ) {}
 
   @AddressOnlyThrottle()
   @Throttle({ default: { limit: 10, ttl: 60000 } })
@@ -32,9 +37,17 @@ export class AuthController {
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @Post('member/login')
   async memberLogin(
-    @Body() body: Record<string, string>,
+    @Body() body: MemberLoginDto,
+    @Req() req: Request,
     @Res({ passthrough: true }) res?: Response,
   ) {
+    // Extract client IP via existing trusted proxy configuration
+    const rawIp = (req as any)?.ips?.length ? (req as any).ips[0] : (req as any)?.ip;
+    const clientIp = typeof rawIp === 'string' && rawIp.trim() ? rawIp.trim() : undefined;
+
+    // Server-side verification according to TURNSTILE_ENFORCE safety switch
+    await this.turnstileService.validateMemberLogin(body.turnstileToken, clientIp);
+
     const result = await this.authService.memberLogin(body.membershipNo, body.password);
     if (res && typeof res.cookie === 'function') {
       const thirtyMinutesMs = 30 * 60 * 1000;
@@ -54,4 +67,3 @@ export class AuthController {
     return result;
   }
 }
-
