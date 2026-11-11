@@ -30,7 +30,8 @@ export class PlotsService {
   ) {}
 
   async findAll(blockId: string, session: any, search?: string) {
-    if (!blockId && (!search || search.length < 2)) {
+    const trimmedSearch = typeof search === 'string' ? search.trim() : '';
+    if (!blockId && trimmedSearch.length < 2) {
       return [];
     }
 
@@ -41,16 +42,23 @@ export class PlotsService {
       whereClause.blockId = { in: session.assignedBlocks || [] };
     }
 
-    if (search) {
-      whereClause.plotNumber = { contains: search, mode: 'insensitive' };
+    if (trimmedSearch) {
+      whereClause.OR = [
+        { plotNumber: { contains: trimmedSearch, mode: 'insensitive' } },
+        { size: { contains: trimmedSearch, mode: 'insensitive' } },
+      ];
       whereClause.category = { not: 'amenity' };
-      whereClause.status = 'available';
+      whereClause.isAdjustment = false;
+      whereClause.status = PlotStatus.available;
     }
 
     return this.prisma.withScopedSession(session, async (tx) => {
       const plots = await tx.plot.findMany({
         where: whereClause,
-        take: search ? 20 : undefined,
+        orderBy: trimmedSearch
+          ? [{ blockId: 'asc' }, { plotNumber: 'asc' }]
+          : undefined,
+        take: trimmedSearch ? 20 : undefined,
         include: {
           currentOwner: {
             select: {

@@ -5,9 +5,11 @@ import {
   BadRequestException,
   ConflictException,
   UnauthorizedException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { RealtimeService } from '../realtime/realtime.service';
+import { StorageService } from '../storage/storage.service';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import {
@@ -38,7 +40,133 @@ export class CustomersService {
   constructor(
     private prisma: PrismaService,
     private realtime: RealtimeService,
+    @Optional() private storageService?: StorageService,
   ) { }
+
+  private normalizeApplicantPhotoUrl(rawUrl?: string): string | undefined {
+    if (!rawUrl || typeof rawUrl !== 'string') return undefined;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.includes('placeholder')) return undefined;
+    if (trimmed.startsWith('data:') || trimmed.startsWith('blob:')) {
+      throw new BadRequestException({
+        error: 'INVALID_PHOTO_URL',
+        message: 'Applicant photos must be uploaded to private storage. Data or blob URLs are not permitted.',
+      });
+    }
+    return trimmed;
+  }
+
+  private async upsertCanonicalApplicantPhoto(
+    tx: any,
+    customerId: string,
+    bookingId: string | null,
+    photoUrl: string | undefined,
+    session: any,
+  ): Promise<void> {
+    const normalized = this.normalizeApplicantPhotoUrl(photoUrl);
+    if (!normalized) return;
+
+    const uploadedById = session.customerId || session.adminId || session.username || 'system';
+
+    if (
+      typeof tx.customerDocument?.findFirst === 'function' &&
+      typeof tx.customerDocument?.update === 'function' &&
+      typeof tx.customerDocument?.create === 'function'
+    ) {
+      const existingPhoto = await tx.customerDocument.findFirst({
+        where: { customerId, type: DocumentType.applicant_photo },
+        orderBy: { uploadedAt: 'desc' },
+      });
+
+      if (existingPhoto) {
+        await tx.customerDocument.update({
+          where: { id: existingPhoto.id },
+          data: {
+            fileUrl: normalized,
+            ...(bookingId ? { bookingId } : {}),
+            uploadedAt: new Date(),
+            uploadedById,
+          },
+        });
+        return;
+      }
+
+      await tx.customerDocument.create({
+        data: {
+          customerId,
+          bookingId,
+          type: DocumentType.applicant_photo,
+          fileName: 'applicant_photo.jpg',
+          fileUrl: normalized,
+          fileSizeKb: 1,
+          uploadedById,
+        },
+      });
+      return;
+    }
+
+    const docId = bookingId ? `cdoc-${bookingId}-photo` : `cdoc-${customerId}-photo`;
+    await tx.customerDocument.upsert({
+      where: { id: docId },
+      create: {
+        id: docId,
+        customerId,
+        bookingId,
+        type: DocumentType.applicant_photo,
+        fileName: 'applicant_photo.jpg',
+        fileUrl: normalized,
+        fileSizeKb: 1,
+        uploadedById,
+      },
+      update: {
+        customerId,
+        fileUrl: normalized,
+        uploadedById,
+      },
+    });
+  }
+
+  private async resolveCustomerPhotoUrl(fileUrl: string | null | undefined, session: any): Promise<string | null> {
+    if (!fileUrl) return null;
+    const trimmed = String(fileUrl).trim();
+    if (!trimmed) return null;
+
+    if (
+      trimmed.startsWith('http://') ||
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('/') ||
+      trimmed.startsWith('data:')
+    ) {
+      return trimmed;
+    }
+
+    if (!this.storageService) {
+      return trimmed;
+    }
+
+    let bucket = 'customer-documents';
+    let key = trimmed;
+    if (trimmed.startsWith('member-documents:')) {
+      bucket = 'member-documents';
+      key = trimmed.slice('member-documents:'.length);
+    } else if (trimmed.startsWith('customer-documents:')) {
+      bucket = 'customer-documents';
+      key = trimmed.slice('customer-documents:'.length);
+    }
+
+    key = key.split('?')[0].trim();
+    if (!key) return trimmed;
+
+    try {
+      const signed = await this.storageService.generateSignedViewUrl(
+        { bucket, key },
+        { ...session, isInternalService: true },
+      );
+      return signed?.viewUrl || trimmed;
+    } catch {
+      return trimmed;
+    }
+  }
 
   /**
    * Helper: System lookup to verify plot registration and validate administrative block scope.
@@ -301,6 +429,7 @@ export class CustomersService {
           documents: {
             where: { type: 'applicant_photo' },
             select: { fileUrl: true },
+            orderBy: { uploadedAt: 'desc' },
             take: 1,
           },
           strikes: {
@@ -399,89 +528,96 @@ export class CustomersService {
         }
       }
 
-      const formattedCustomers = customers.map(c => {
-        let plotCount = 0;
-        let totalPaid = 0;
-        let outstandingTotal = 0;
-        let installmentsPaidCount = 0;
-        let installmentsDueCount = 0;
-        const plots: any[] = [];
+      const formattedCustomers = await Promise.all(
+        customers.map(async (c) => {
+          let plotCount = 0;
+          let totalPaid = 0;
+          let outstandingTotal = 0;
+          let installmentsPaidCount = 0;
+          let installmentsDueCount = 0;
+          const plots: any[] = [];
 
-        c.bookings.forEach(b => {
-          if (b.plot && (session.role === 'super_admin' || (session.assignedBlocks && session.assignedBlocks.includes(b.plot.blockId)))) {
-            plotCount++;
-            const agg = paymentAggMap.get(b.id) || {
-              billsCount: 0,
-              totalPaid: 0,
-              installmentsPaidCount: 0,
-              installmentsDueCount: 0,
-            };
-            const billsCount = agg.billsCount;
-            const hasPaymentPlan = billsCount > 0;
-            const savedPlan = b.installmentPlan as any;
-            const savedPrice = Number(savedPlan?.totalPayment || b.plot.price || 0);
-            plots.push({
-              id: b.plot.id,
-              plotId: b.plot.id,
-              bookingId: b.id,
-              blockId: b.plot.blockId,
-              block: b.plot.blockId,
-              blockName: b.plot.block?.name || b.plot.blockId,
-              plotNumber: b.plot.plotNumber,
-              size: b.plot.size || '',
-              category: b.plot.category || 'residential',
-              price: savedPrice,
-              paymentType: (b.paymentType as any) || 'installment',
-              bookingDate: b.bookingDate ? b.bookingDate.toISOString().split('T')[0] : '',
-              hasPaymentPlan,
-              billsCount,
-              installmentPlan: savedPlan,
-              paperInstallmentRef: b.paperInstallmentRef,
-            });
-            const price = savedPrice;
-            const paid = agg.totalPaid;
-            totalPaid += paid;
-            outstandingTotal += Math.max(0, price - paid);
-            installmentsPaidCount += agg.installmentsPaidCount;
-            installmentsDueCount += agg.installmentsDueCount;
-          }
-        });
+          c.bookings.forEach((b) => {
+            if (b.plot && (session.role === 'super_admin' || (session.assignedBlocks && session.assignedBlocks.includes(b.plot.blockId)))) {
+              plotCount++;
+              const agg = paymentAggMap.get(b.id) || {
+                billsCount: 0,
+                totalPaid: 0,
+                installmentsPaidCount: 0,
+                installmentsDueCount: 0,
+              };
+              const billsCount = agg.billsCount;
+              const hasPaymentPlan = billsCount > 0;
+              const savedPlan = b.installmentPlan as any;
+              const savedPrice = Number(savedPlan?.totalPayment || b.plot.price || 0);
+              plots.push({
+                id: b.plot.id,
+                plotId: b.plot.id,
+                bookingId: b.id,
+                blockId: b.plot.blockId,
+                block: b.plot.blockId,
+                blockName: b.plot.block?.name || b.plot.blockId,
+                plotNumber: b.plot.plotNumber,
+                size: b.plot.size || '',
+                category: b.plot.category || 'residential',
+                price: savedPrice,
+                paymentType: (b.paymentType as any) || 'installment',
+                bookingDate: b.bookingDate ? b.bookingDate.toISOString().split('T')[0] : '',
+                hasPaymentPlan,
+                billsCount,
+                installmentPlan: savedPlan,
+                paperInstallmentRef: b.paperInstallmentRef,
+              });
+              const price = savedPrice;
+              const paid = agg.totalPaid;
+              totalPaid += paid;
+              outstandingTotal += Math.max(0, price - paid);
+              installmentsPaidCount += agg.installmentsPaidCount;
+              installmentsDueCount += agg.installmentsDueCount;
+            }
+          });
 
-        const strikeHistory = (c.strikes || []).map(s => ({
-          id: s.id,
-          reason: s.reason,
-          date: s.assignedAt ? s.assignedAt.toISOString() : '',
-          assignedAt: s.assignedAt ? s.assignedAt.toISOString() : '',
-          assignedBy: s.assignedBy || 'Super Admin',
-        }));
+          const strikeHistory = (c.strikes || []).map((s) => ({
+            id: s.id,
+            reason: s.reason,
+            date: s.assignedAt ? s.assignedAt.toISOString() : '',
+            assignedAt: s.assignedAt ? s.assignedAt.toISOString() : '',
+            assignedBy: s.assignedBy || 'Super Admin',
+          }));
 
-        return {
-          id: c.id,
-          membershipNo: c.membershipNo,
-          fullName: c.fullName,
-          phone: c.phone,
-          cnic: c.cnic,
-          email: c.email,
-          fatherOrHusbandName: c.fatherOrHusbandName || undefined,
-          nokName: c.nokName || undefined,
-          nokCnic: c.nokCnic || undefined,
-          mailingAddress: c.mailingAddress || undefined,
-          city: c.city || undefined,
-          createdDate: c.createdDate ? c.createdDate.toISOString().split('T')[0] : undefined,
-          accountStatus: c.accountStatus,
-          registrationStatus: c.registrationStatus,
-          credentialsPending: c.credentialsPending,
-          strikeCount: c.strikes?.length || c._count.strikes,
-          strikeHistory,
-          applicantPhotoUrl: c.documents?.[0]?.fileUrl || undefined,
-          plotCount,
-          plots,
-          installmentsPaidCount,
-          installmentsDueCount,
-          totalPaid,
-          outstandingTotal
-        };
-      });
+          const resolvedApplicantPhotoUrl = await this.resolveCustomerPhotoUrl(
+            c.documents?.[0]?.fileUrl,
+            session,
+          );
+
+          return {
+            id: c.id,
+            membershipNo: c.membershipNo,
+            fullName: c.fullName,
+            phone: c.phone,
+            cnic: c.cnic,
+            email: c.email,
+            fatherOrHusbandName: c.fatherOrHusbandName || undefined,
+            nokName: c.nokName || undefined,
+            nokCnic: c.nokCnic || undefined,
+            mailingAddress: c.mailingAddress || undefined,
+            city: c.city || undefined,
+            createdDate: c.createdDate ? c.createdDate.toISOString().split('T')[0] : undefined,
+            accountStatus: c.accountStatus,
+            registrationStatus: c.registrationStatus,
+            credentialsPending: c.credentialsPending,
+            strikeCount: c.strikes?.length || c._count.strikes,
+            strikeHistory,
+            applicantPhotoUrl: resolvedApplicantPhotoUrl || undefined,
+            plotCount,
+            plots,
+            installmentsPaidCount,
+            installmentsDueCount,
+            totalPaid,
+            outstandingTotal,
+          };
+        }),
+      );
 
       return {
         customers: formattedCustomers,
@@ -522,7 +658,9 @@ export class CustomersService {
               societyDocuments: true,
             },
           },
-          documents: true,
+          documents: {
+            orderBy: { uploadedAt: 'desc' },
+          },
           strikes: true,
         },
       });
@@ -544,6 +682,17 @@ export class CustomersService {
       }
       customer.bookings = customer.bookings.filter((b) =>
         session.assignedBlocks.includes(b.plot.blockId),
+      );
+    }
+
+    if (customer.documents && customer.documents.length > 0) {
+      await Promise.all(
+        customer.documents.map(async (doc: any) => {
+          const resolved = await this.resolveCustomerPhotoUrl(doc.fileUrl, session);
+          if (resolved) {
+            doc.fileUrl = resolved;
+          }
+        }),
       );
     }
 
@@ -1951,27 +2100,14 @@ export class CustomersService {
         },
       });
 
-      // 7. Optional Physical Documents (Only when non-empty and not placeholder)
-      if (dto.applicantPhotoUrl && !dto.applicantPhotoUrl.includes('placeholder')) {
-        await tx.customerDocument.upsert({
-          where: { id: `cdoc-${booking.id}-photo` },
-          create: {
-            id: `cdoc-${booking.id}-photo`,
-            customerId: effectiveCustomer.id,
-            bookingId: booking.id,
-            type: DocumentType.applicant_photo,
-            fileName: 'applicant_photo.jpg',
-            fileUrl: dto.applicantPhotoUrl,
-            fileSizeKb: 250,
-            uploadedById: session.adminId || session.username || 'system',
-          },
-          update: {
-            customerId: effectiveCustomer.id,
-            fileUrl: dto.applicantPhotoUrl,
-            uploadedById: session.adminId || session.username || 'system',
-          },
-        });
-      }
+      // 7. Optional Physical Documents (Only when non-empty and not placeholder; preserves existing photo when omitted)
+      await this.upsertCanonicalApplicantPhoto(
+        tx,
+        effectiveCustomer.id,
+        booking.id,
+        dto.applicantPhotoUrl,
+        session,
+      );
       // Note: cnicCopyUrl CustomerDocument creation deprecated to enforce Applicant-Photo only compliance
 
       // 8. Record unified PLOT_BOOKED audit event
@@ -2107,6 +2243,7 @@ export class CustomersService {
         paperInstallmentRef: dto.paperInstallmentRef,
         installmentPlan: dto.installmentPlan,
         plotPrice: dto.plotPrice,
+        applicantPhotoUrl: dto.applicantPhotoUrl,
       }, session);
     }
 
@@ -2360,27 +2497,14 @@ export class CustomersService {
         },
       });
 
-      // Optional Applicant Photo Document (Only when non-empty and not placeholder)
-      if (dto.applicantPhotoUrl && !dto.applicantPhotoUrl.includes('placeholder')) {
-        await tx.customerDocument.upsert({
-          where: { id: `cdoc-${bookingId}-photo` },
-          create: {
-            id: `cdoc-${bookingId}-photo`,
-            customerId: customer.id,
-            bookingId,
-            type: DocumentType.applicant_photo,
-            fileName: 'applicant_photo.jpg',
-            fileUrl: dto.applicantPhotoUrl,
-            fileSizeKb: 250,
-            uploadedById: session.adminId || session.username || 'system',
-          },
-          update: {
-            customerId: customer.id,
-            fileUrl: dto.applicantPhotoUrl,
-            uploadedById: session.adminId || session.username || 'system',
-          },
-        });
-      }
+      // Optional Applicant Photo Document (preserves existing photo when omitted; rejects raw data:/blob: URIs)
+      await this.upsertCanonicalApplicantPhoto(
+        tx,
+        customer.id,
+        bookingId,
+        dto.applicantPhotoUrl,
+        session,
+      );
 
       // 8. Write one PLOT_BOOKED audit in that same save with plotId, customerId, bookingId, paymentType, and salePrice set to the saved price
       await tx.auditEntry.create({
@@ -2682,6 +2806,14 @@ export class CustomersService {
       ];
       await tx.societyDocument.createMany({ data: docsToCreate });
 
+      await this.upsertCanonicalApplicantPhoto(
+        tx,
+        customer.id,
+        bookingId,
+        dto.applicantPhotoUrl,
+        session,
+      );
+
       // 7. Audit Entry
       await tx.auditEntry.create({
         data: {
@@ -2966,6 +3098,14 @@ export class CustomersService {
       });
     }
 
+    const normalizedFileUrl = this.normalizeApplicantPhotoUrl(dto.fileUrl);
+    if (!normalizedFileUrl) {
+      throw new BadRequestException({
+        error: 'INVALID_FILE_URL',
+        message: 'Uploaded applicant photograph storage reference is required.',
+      });
+    }
+
     const doc = await this.prisma.withScopedSession(session, async (tx) => {
       const created = await tx.customerDocument.create({
         data: {
@@ -2973,9 +3113,10 @@ export class CustomersService {
           bookingId: dto.bookingId || null,
           type: dto.type,
           label: dto.type === DocumentType.other ? dto.label?.trim() : null,
-          fileUrl: dto.fileUrl,
+          fileUrl: normalizedFileUrl,
           fileName: dto.fileName,
           fileSizeKb: dto.fileSizeKb || 1,
+          uploadedAt: new Date(),
           uploadedById: session.adminId || session.id || session.username || 'admin',
         },
       });
@@ -2995,7 +3136,8 @@ export class CustomersService {
       return created;
     });
 
-    return { ok: true, document: doc };
+    const resolvedUrl = await this.resolveCustomerPhotoUrl(doc.fileUrl, session);
+    return { ok: true, document: { ...doc, fileUrl: resolvedUrl || doc.fileUrl } };
   }
 
   /**
@@ -3196,19 +3338,21 @@ export class CustomersService {
         },
       });
 
+      let latestPhotoFileUrl: string | null | undefined = undefined;
       if (dto.applicantPhotoUrl !== undefined) {
         const trimmedPhoto = dto.applicantPhotoUrl.trim();
         if (trimmedPhoto.startsWith('data:') || trimmedPhoto.startsWith('blob:')) {
           throw new BadRequestException('Profile photos must be uploaded to storage. Data or blob URLs are not permitted.');
         }
-        if (trimmedPhoto.length > 0) {
+        if (trimmedPhoto.length > 0 && !trimmedPhoto.includes('placeholder')) {
           const existingPhoto = await tx.customerDocument.findFirst({
             where: { customerId: id, type: 'applicant_photo' },
+            orderBy: { uploadedAt: 'desc' },
           });
           if (existingPhoto) {
             await tx.customerDocument.update({
               where: { id: existingPhoto.id },
-              data: { fileUrl: trimmedPhoto },
+              data: { fileUrl: trimmedPhoto, uploadedAt: new Date() },
             });
           } else {
             await tx.customerDocument.create({
@@ -3218,15 +3362,24 @@ export class CustomersService {
                 fileName: 'applicant_photo.jpg',
                 fileUrl: trimmedPhoto,
                 fileSizeKb: 1,
+                uploadedAt: new Date(),
                 uploadedById: session.customerId || session.adminId || session.username,
               },
             });
           }
-        } else {
+          latestPhotoFileUrl = trimmedPhoto;
+        } else if (trimmedPhoto.length === 0) {
           await tx.customerDocument.deleteMany({
             where: { customerId: id, type: 'applicant_photo' },
           });
+          latestPhotoFileUrl = null;
         }
+      } else {
+        const currentPhoto = await tx.customerDocument.findFirst({
+          where: { customerId: id, type: 'applicant_photo' },
+          orderBy: { uploadedAt: 'desc' },
+        });
+        latestPhotoFileUrl = currentPhoto?.fileUrl || null;
       }
 
       await tx.auditEntry.create({
@@ -3253,10 +3406,21 @@ export class CustomersService {
         },
       });
 
-      return cust;
+      return { cust, latestPhotoFileUrl };
     });
 
-    return { ok: true, customer: updated };
+    const resolvedApplicantPhotoUrl = await this.resolveCustomerPhotoUrl(
+      updated.latestPhotoFileUrl,
+      session,
+    );
+
+    return {
+      ok: true,
+      customer: {
+        ...updated.cust,
+        applicantPhotoUrl: resolvedApplicantPhotoUrl,
+      },
+    };
   }
 
   /**
@@ -3915,6 +4079,14 @@ export class CustomersService {
         },
       ];
       await tx.societyDocument.createMany({ data: docsToCreate });
+
+      await this.upsertCanonicalApplicantPhoto(
+        tx,
+        customer.id,
+        booking.id,
+        dto.applicantPhotoUrl,
+        session,
+      );
 
       // 6. Record immutable PAYMENT_PLAN_ASSIGNED audit event (preserves original PLOT_BOOKED minimal booking audit)
       await tx.auditEntry.create({

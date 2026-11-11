@@ -30,8 +30,26 @@ export class PlotsController {
   constructor(private readonly plotsService: PlotsService) {}
 
   @Get()
-  @RequirePermission('can_view_master_plan')
   async findAll(@Query('blockId') blockId: string, @Query('search') search: string, @CurrentSession() session: any) {
+    if (session.role !== 'super_admin') {
+      const hasMasterPlanOrBookingAccess = Boolean(
+        session.permissions?.can_view_master_plan ||
+        (session.permissions?.can_reserve && session.permissions?.can_book),
+      );
+      const hasCustomerBookingAccess = Boolean(
+        !blockId &&
+        typeof search === 'string' &&
+        search.trim().length > 0 &&
+        session.permissions?.can_create_customer &&
+        session.permissions?.can_view_customers,
+      );
+      if (!hasMasterPlanOrBookingAccess && !hasCustomerBookingAccess) {
+        throw new ForbiddenException({
+          reason: 'PERMISSION_DENIED',
+          message: 'You do not have permission to view the master plan',
+        });
+      }
+    }
     return this.plotsService.findAll(blockId, session, search);
   }
 

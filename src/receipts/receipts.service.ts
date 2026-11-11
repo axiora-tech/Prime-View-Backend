@@ -1114,7 +1114,7 @@ export class ReceiptsService {
   }
 
   async getUnreadCount(session: any, sinceStr?: string) {
-    const customerId = session.sub || session.id || session.customerId;
+    const customerId = session.customerId || session.sub || session.id;
     if (!customerId) return { ok: true, unreadCount: 0 };
 
     return this.prisma.withScopedSession(session, async (tx) => {
@@ -1178,7 +1178,7 @@ export class ReceiptsService {
 
     const customerId = !isCustomer
       ? (targetCustomerId ? String(targetCustomerId).trim() : undefined)
-      : (session.sub || session.id || session.customerId);
+      : (session.customerId || session.sub || session.id);
 
     const booking = await this.prisma.withScopedSession(session, async (tx) => {
       const whereClause: any = { status: { in: ['active', 'completed'] } };

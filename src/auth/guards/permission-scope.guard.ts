@@ -1,5 +1,6 @@
 import { CanActivate, ExecutionContext, Injectable, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { ALLOW_CUSTOMER_KEY } from '../../common/decorators/allow-customer.decorator';
 
 @Injectable()
 export class PermissionScopeGuard implements CanActivate {
@@ -18,6 +19,10 @@ export class PermissionScopeGuard implements CanActivate {
       context.getHandler(),
       context.getClass(),
     ]);
+    const allowCustomer = this.reflector.getAllAndOverride<boolean>(ALLOW_CUSTOMER_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
 
     if (isPublic) {
       return true;
@@ -27,8 +32,12 @@ export class PermissionScopeGuard implements CanActivate {
       return false; // Should be handled by JwtAuthGuard first
     }
 
-    // Member accounts can NEVER access administrative endpoints protected by PermissionScopeGuard
+    // Member accounts may only access routes explicitly marked with @AllowCustomer();
+    // all other routes under PermissionScopeGuard remain strictly administrative.
     if (session.role === 'customer') {
+      if (allowCustomer === true && session.customerId) {
+        return true;
+      }
       throw new ForbiddenException({
         reason: 'PERMISSION_DENIED',
         message: 'Society member accounts cannot access administrative endpoints.',

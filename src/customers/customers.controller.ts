@@ -17,6 +17,7 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PermissionScopeGuard } from '../auth/guards/permission-scope.guard';
 import { CurrentSession } from '../common/decorators/current-session.decorator';
 import { RequirePermission } from '../common/decorators/require-permission.decorator';
+import { AllowCustomer } from '../common/decorators/allow-customer.decorator';
 import { CreateMinimalBookingDto } from './dto/create-minimal-booking.dto';
 import { CompleteRegistrationDto } from './dto/complete-registration.dto';
 import { CreateCustomerWithBookingDto } from './dto/create-customer-with-booking.dto';
@@ -174,6 +175,7 @@ export class CustomersController {
   }
 
   @Post(':id/accept-terms')
+  @AllowCustomer()
   async acceptTerms(
     @Param('id') id: string,
     @CurrentSession() session: any,
@@ -201,11 +203,13 @@ export class CustomersController {
   }
 
   @Get(':id')
+  @AllowCustomer()
   async findOne(@Param('id') id: string, @CurrentSession() session: any) {
     return this.customersService.findOne(id, session);
   }
 
   @Patch(':id/profile')
+  @AllowCustomer()
   @HttpCode(HttpStatus.OK)
   async updateProfile(
     @Param('id') id: string,
@@ -216,6 +220,7 @@ export class CustomersController {
   }
 
   @Post(':id/change-password')
+  @AllowCustomer()
   @HttpCode(HttpStatus.OK)
   async changePassword(
     @Param('id') id: string,

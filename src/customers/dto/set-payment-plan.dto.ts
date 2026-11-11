@@ -20,4 +20,8 @@ export class SetPaymentPlanDto {
   @Type(() => Number)
   @IsNumber()
   plotPrice?: number;
+
+  @IsString()
+  @IsOptional()
+  applicantPhotoUrl?: string;
 }

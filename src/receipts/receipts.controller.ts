@@ -18,6 +18,7 @@ import { ReceiptsService } from './receipts.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PermissionScopeGuard } from '../auth/guards/permission-scope.guard';
 import { CurrentSession } from '../common/decorators/current-session.decorator';
+import { AllowCustomer } from '../common/decorators/allow-customer.decorator';
 import { SubmitReceiptDto } from './dto/submit-receipt.dto';
 import { VerifyReceiptDto } from './dto/verify-receipt.dto';
 import { RejectReceiptDto } from './dto/reject-receipt.dto';
@@ -37,6 +38,7 @@ export class ReceiptsController {
 
   @Throttle({ default: { limit: 20, ttl: 900000 } })
   @Post()
+  @AllowCustomer()
   @HttpCode(HttpStatus.CREATED)
   async submitReceipt(
     @Body() dto: SubmitReceiptDto,
@@ -79,11 +81,13 @@ export class ReceiptsController {
   }
 
   @Get('me')
+  @AllowCustomer()
   async getCustomerReceipts(@CurrentSession() session: any) {
     return this.receiptsService.getCustomerReceipts(session);
   }
 
   @Get('unread-count')
+  @AllowCustomer()
   async getUnreadCount(
     @Query('since') since: string,
     @CurrentSession() session: any,
@@ -92,6 +96,7 @@ export class ReceiptsController {
   }
 
   @Get('balloon-preview')
+  @AllowCustomer()
   async getBalloonPreview(
     @Query('plotId') plotId: string,
     @Query('bookingId') bookingId: string,
@@ -155,6 +160,7 @@ export class ReceiptsController {
 
 
   @Get(':id/file')
+  @AllowCustomer()
   async getReceiptFile(
     @Param('id') id: string,
     @CurrentSession() session: any,
