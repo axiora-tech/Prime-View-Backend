@@ -20,10 +20,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         throw new UnauthorizedException('Admin identifier missing in session token');
       }
 
-      const admin = await this.prisma.adminUser.findUnique({
-        where: { id: adminId },
-        include: { assignments: true },
-      });
+      const admin = await this.prisma.withScopedSession(
+        { role: 'system_auth', source: 'auth_internal' },
+        async (tx) =>
+          tx.adminUser.findUnique({
+            where: { id: adminId },
+            include: { assignments: true },
+          }),
+      );
 
       if (!admin) {
         throw new UnauthorizedException('Administrator account not found');

@@ -104,6 +104,10 @@ export class AppThrottlerGuard extends ThrottlerGuard {
       }
 
       const now = Date.now();
+      const runSystemAuthLookup = <T>(fn: (client: any) => Promise<T>): Promise<T> =>
+        typeof (this.prisma as any).withScopedSession === 'function'
+          ? this.prisma.withScopedSession({ role: 'system_auth', source: 'auth_internal' }, fn)
+          : fn(this.prisma);
 
       // Check Admin identity
       if (payload.adminId) {
@@ -115,10 +119,12 @@ export class AppThrottlerGuard extends ThrottlerGuard {
         }
 
         try {
-          const admin = await this.prisma.adminUser.findUnique({
-            where: { id: payload.adminId },
-            select: { id: true, status: true },
-          });
+          const admin = await runSystemAuthLookup<{ id: string; status: string } | null>((tx) =>
+            tx.adminUser.findUnique({
+              where: { id: payload.adminId },
+              select: { id: true, status: true },
+            }),
+          );
 
           const isActive = !!admin && admin.status === 'active';
           this.userStatusCache.set(cacheKey, {
@@ -144,10 +150,12 @@ export class AppThrottlerGuard extends ThrottlerGuard {
         }
 
         try {
-          const customer = await this.prisma.customer.findUnique({
-            where: { id: payload.customerId },
-            select: { id: true, accountStatus: true },
-          });
+          const customer = await runSystemAuthLookup<{ id: string; accountStatus: string } | null>((tx) =>
+            tx.customer.findUnique({
+              where: { id: payload.customerId },
+              select: { id: true, accountStatus: true },
+            }),
+          );
 
           const isActive = !!customer && customer.accountStatus !== 'suspended';
           this.userStatusCache.set(cacheKey, {

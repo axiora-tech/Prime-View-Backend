@@ -227,15 +227,17 @@ export class AdminService {
       });
     }
 
-    const blocks = await this.prisma.block.findMany({
-      select: {
-        id: true,
-        name: true,
-        description: true,
-        totalPlots: true,
-      },
-      orderBy: { name: 'asc' },
-    });
+    const blocks = await this.prisma.withScopedSession(session, async (tx) =>
+      tx.block.findMany({
+        select: {
+          id: true,
+          name: true,
+          description: true,
+          totalPlots: true,
+        },
+        orderBy: { name: 'asc' },
+      }),
+    );
     return { ok: true, blocks };
   }
 
@@ -296,10 +298,12 @@ export class AdminService {
 
     // Verify all assigned blocks exist in the Block table
     if (assignedBlocks.length > 0) {
-      const existingBlocks = await this.prisma.block.findMany({
-        where: { id: { in: assignedBlocks } },
-        select: { id: true },
-      });
+      const existingBlocks = await this.prisma.withScopedSession(session, async (tx) =>
+        tx.block.findMany({
+          where: { id: { in: assignedBlocks } },
+          select: { id: true },
+        }),
+      );
       const existingBlockIds = new Set(existingBlocks.map((b) => b.id));
       const invalidBlocks = assignedBlocks.filter((bId) => !existingBlockIds.has(bId));
       if (invalidBlocks.length > 0) {
@@ -411,9 +415,11 @@ export class AdminService {
     if (dto.username !== undefined && dto.username.trim().length > 0) {
       cleanUsername = dto.username.trim().toLowerCase().replace(/^@/, '');
       if (cleanUsername !== targetUser.username.toLowerCase()) {
-        const existing = await this.prisma.adminUser.findUnique({
-          where: { username: cleanUsername },
-        });
+        const existing = await this.prisma.withScopedSession(session, async (tx) =>
+          tx.adminUser.findUnique({
+            where: { username: cleanUsername },
+          }),
+        );
         if (existing && existing.id !== targetUser.id) {
           throw new BadRequestException({
             error: 'USERNAME_TAKEN',
@@ -452,10 +458,12 @@ export class AdminService {
 
     // Verify all assigned blocks exist in the Block table BEFORE altering assignments
     if (dto.assignedBlocks !== undefined && dto.assignedBlocks.length > 0) {
-      const existingBlocks = await this.prisma.block.findMany({
-        where: { id: { in: dto.assignedBlocks } },
-        select: { id: true },
-      });
+      const existingBlocks = await this.prisma.withScopedSession(session, async (tx) =>
+        tx.block.findMany({
+          where: { id: { in: dto.assignedBlocks } },
+          select: { id: true },
+        }),
+      );
       const existingBlockIds = new Set(existingBlocks.map((b) => b.id));
       const invalidBlocks = dto.assignedBlocks.filter((bId) => !existingBlockIds.has(bId));
       if (invalidBlocks.length > 0) {
@@ -723,10 +731,12 @@ export class AdminService {
       throw new UnauthorizedException('Invalid session');
     }
 
-    const admin = await this.prisma.adminUser.findUnique({
-      where: { id: adminId },
-      include: { assignments: true },
-    });
+    const admin = await this.prisma.withScopedSession(session, async (tx) =>
+      tx.adminUser.findUnique({
+        where: { id: adminId },
+        include: { assignments: true },
+      }),
+    );
 
     if (!admin) {
       throw new NotFoundException('Administrator account not found');

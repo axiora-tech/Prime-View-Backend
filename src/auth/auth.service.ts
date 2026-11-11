@@ -101,10 +101,14 @@ export class AuthService {
     this.checkAccountBurst(`admin:${username.toLowerCase().trim()}`);
 
     const normalizedUsername = username.trim();
-    const user = await this.prisma.adminUser.findFirst({
-      where: { username: { equals: normalizedUsername, mode: 'insensitive' } },
-      include: { assignments: true },
-    });
+    const user = await this.prisma.withScopedSession(
+      { role: 'system_auth', source: 'auth_internal' },
+      async (tx) =>
+        tx.adminUser.findFirst({
+          where: { username: { equals: normalizedUsername, mode: 'insensitive' } },
+          include: { assignments: true },
+        }),
+    );
 
     if (!user) {
       // Execute dummy bcrypt comparison to neutralize username enumeration timing attacks
@@ -129,10 +133,14 @@ export class AuthService {
         ? new Date(now.getTime() + this.REFILL_INTERVAL_MS)
         : now;
 
-      await this.prisma.adminUser.update({
-        where: { id: user.id },
-        data: { failedLoginAttempts: newCount, lockedUntil },
-      });
+      await this.prisma.withScopedSession(
+        { role: 'system_auth', source: 'auth_internal' },
+        async (tx) =>
+          tx.adminUser.update({
+            where: { id: user.id },
+            data: { failedLoginAttempts: newCount, lockedUntil },
+          }),
+      );
 
       // Audit log failed login
       try {
@@ -161,10 +169,14 @@ export class AuthService {
 
     // A correct password clears that account’s failures
     if (user.failedLoginAttempts > 0 || user.lockedUntil !== null) {
-      await this.prisma.adminUser.update({
-        where: { id: user.id },
-        data: { failedLoginAttempts: 0, lockedUntil: null },
-      });
+      await this.prisma.withScopedSession(
+        { role: 'system_auth', source: 'auth_internal' },
+        async (tx) =>
+          tx.adminUser.update({
+            where: { id: user.id },
+            data: { failedLoginAttempts: 0, lockedUntil: null },
+          }),
+      );
     }
 
     // Audit log successful login
@@ -210,9 +222,13 @@ export class AuthService {
 
     this.checkAccountBurst(`member:${membershipNo.toLowerCase().trim()}`);
 
-    const customer = await this.prisma.customer.findUnique({
-      where: { membershipNo },
-    });
+    const customer = await this.prisma.withScopedSession(
+      { role: 'system_auth', source: 'auth_internal' },
+      async (tx) =>
+        tx.customer.findUnique({
+          where: { membershipNo },
+        }),
+    );
 
     if (!customer) {
       throw new UnauthorizedException('Invalid credentials.');
@@ -241,10 +257,14 @@ export class AuthService {
         ? new Date(now.getTime() + this.REFILL_INTERVAL_MS)
         : now;
 
-      await this.prisma.customer.update({
-        where: { id: customer.id },
-        data: { failedLoginAttempts: newCount, lockedUntil },
-      });
+      await this.prisma.withScopedSession(
+        { role: 'system_auth', source: 'auth_internal' },
+        async (tx) =>
+          tx.customer.update({
+            where: { id: customer.id },
+            data: { failedLoginAttempts: newCount, lockedUntil },
+          }),
+      );
 
       // Audit log failed member login
       try {
@@ -272,14 +292,18 @@ export class AuthService {
     }
 
     // A correct password clears that account’s failures
-    await this.prisma.customer.update({
-      where: { id: customer.id },
-      data: {
-        failedLoginAttempts: 0,
-        lockedUntil: null,
-        lastLogin: now,
-      },
-    });
+    await this.prisma.withScopedSession(
+      { role: 'system_auth', source: 'auth_internal' },
+      async (tx) =>
+        tx.customer.update({
+          where: { id: customer.id },
+          data: {
+            failedLoginAttempts: 0,
+            lockedUntil: null,
+            lastLogin: now,
+          },
+        }),
+    );
 
     // Audit log successful member login
     try {

@@ -316,24 +316,26 @@ export class StorageService {
     const cleanKey = key.trim();
 
     if (bucket === 'customer-documents') {
-      const doc = await this.prisma.customerDocument.findFirst({
-        where: {
-          OR: [
-            { fileUrl: cleanKey },
-            { fileUrl: { contains: cleanKey } },
-          ],
-        },
-        include: {
-          customer: {
-            include: {
-              bookings: {
-                where: { status: { notIn: ['cancelled', 'released', 'void'] } },
-                select: { plot: { select: { blockId: true } } },
+      const doc = await this.prisma.withScopedSession(session, async (tx) =>
+        tx.customerDocument.findFirst({
+          where: {
+            OR: [
+              { fileUrl: cleanKey },
+              { fileUrl: { contains: cleanKey } },
+            ],
+          },
+          include: {
+            customer: {
+              include: {
+                bookings: {
+                  where: { status: { notIn: ['cancelled', 'released', 'void'] } },
+                  select: { plot: { select: { blockId: true } } },
+                },
               },
             },
           },
-        },
-      });
+        }),
+      );
 
       if (!doc) {
         throw new NotFoundException({
@@ -390,13 +392,22 @@ export class StorageService {
     }
 
     if (bucket === 'receipts') {
-      const receipt = await this.prisma.receiptSubmission.findFirst({
-        where: {
-          OR: [
-            { receiptFileUrl: cleanKey },
-            { receiptFileUrl: { contains: cleanKey } },
-          ],
-        },
+      const { receipt, booking } = await this.prisma.withScopedSession(session, async (tx) => {
+        const r = await tx.receiptSubmission.findFirst({
+          where: {
+            OR: [
+              { receiptFileUrl: cleanKey },
+              { receiptFileUrl: { contains: cleanKey } },
+            ],
+          },
+        });
+        const b = r?.bookingId
+          ? await tx.booking.findUnique({
+              where: { id: r.bookingId },
+              select: { plot: { select: { blockId: true } } },
+            })
+          : null;
+        return { receipt: r, booking: b };
       });
 
       if (!receipt) {
@@ -433,10 +444,6 @@ export class StorageService {
         }
 
         if (Array.isArray(session.assignedBlocks) && session.assignedBlocks.length > 0 && receipt.bookingId) {
-          const booking = await this.prisma.booking.findUnique({
-            where: { id: receipt.bookingId },
-            select: { plot: { select: { blockId: true } } },
-          });
           if (booking?.plot?.blockId && !session.assignedBlocks.includes(booking.plot.blockId)) {
             throw new ForbiddenException({
               error: 'FORBIDDEN',
@@ -454,13 +461,26 @@ export class StorageService {
     }
 
     if (bucket === 'member-documents') {
-      const societyDoc = await this.prisma.societyDocument.findFirst({
-        where: {
-          OR: [
-            { fileUrl: cleanKey },
-            { fileUrl: { contains: cleanKey } },
-          ],
-        },
+      const { societyDoc, custDoc } = await this.prisma.withScopedSession(session, async (tx) => {
+        const s = await tx.societyDocument.findFirst({
+          where: {
+            OR: [
+              { fileUrl: cleanKey },
+              { fileUrl: { contains: cleanKey } },
+            ],
+          },
+        });
+        const c = s
+          ? null
+          : await tx.customerDocument.findFirst({
+              where: {
+                OR: [
+                  { fileUrl: cleanKey },
+                  { fileUrl: { contains: cleanKey } },
+                ],
+              },
+            });
+        return { societyDoc: s, custDoc: c };
       });
 
       if (societyDoc) {
@@ -474,15 +494,6 @@ export class StorageService {
         }
         return;
       }
-
-      const custDoc = await this.prisma.customerDocument.findFirst({
-        where: {
-          OR: [
-            { fileUrl: cleanKey },
-            { fileUrl: { contains: cleanKey } },
-          ],
-        },
-      });
 
       if (custDoc) {
         if (session.role === 'customer' && custDoc.customerId !== session.customerId) {

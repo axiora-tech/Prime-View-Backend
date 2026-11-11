@@ -40,10 +40,12 @@ export class InquiriesController {
     }
 
     const inquiryId = `inq_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-    await this.prisma.$executeRaw`
-      INSERT INTO "Inquiry" ("id", "name", "phone", "message", "consent", "createdAt")
-      VALUES (${inquiryId}, ${name}, ${phone}, ${message}, ${Boolean(consent)}, NOW())
-    `;
+    await this.prisma.withScopedSession({ role: 'public_anon' }, async (tx) => {
+      await tx.$executeRaw`
+        INSERT INTO "Inquiry" ("id", "name", "phone", "message", "consent", "createdAt")
+        VALUES (${inquiryId}, ${name}, ${phone}, ${message}, ${Boolean(consent)}, NOW())
+      `;
+    });
 
     return {
       ok: true,

@@ -102,15 +102,17 @@ export class ContentService {
         ]);
       });
     } else {
-      [blocks, total] = await Promise.all([
-        this.prisma.contentBlock.findMany({
-          where,
-          orderBy: { lastModifiedAt: 'desc' },
-          skip,
-          take: pageSize,
-        }),
-        this.prisma.contentBlock.count({ where }),
-      ]);
+      [blocks, total] = await this.prisma.withScopedSession({ role: 'public_anon' }, async (tx) => {
+        return Promise.all([
+          tx.contentBlock.findMany({
+            where,
+            orderBy: { lastModifiedAt: 'desc' },
+            skip,
+            take: pageSize,
+          }),
+          tx.contentBlock.count({ where }),
+        ]);
+      });
     }
 
     const enriched = blocks.map((block) => {

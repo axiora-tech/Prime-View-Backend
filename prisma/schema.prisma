@@ -389,12 +389,13 @@ model ReceiptSubmission {
   @@index([customerId, status])
   @@index([status, uploadedAt])
   @@index([bookingId])
+  @@index([paymentRecordId])
 }
 
 model PaymentAllocation {
   id              String             @id @default(uuid())
   receiptId       String
-  receipt         ReceiptSubmission  @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+  receipt         ReceiptSubmission  @relation(fields: [receiptId], references: [id], onDelete: Restrict)
   paymentRecordId String
   paymentRecord   PaymentRecord      @relation(fields: [paymentRecordId], references: [id], onDelete: Restrict)
   amountApplied   Decimal            @db.Decimal(14, 2)

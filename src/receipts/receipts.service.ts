@@ -376,6 +376,16 @@ export class ReceiptsService {
         });
       }
 
+      if (session.role === 'sub_admin') {
+        const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+        if (!booking.plot?.blockId || !assigned.includes(booking.plot.blockId)) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN_BLOCK',
+            message: 'You do not have administrative access to this plot block.',
+          });
+        }
+      }
+
       // 3. Identify target payment record, next unpaid bill & plot balance
       let unpaidOnNextBill = 0;
       let totalStillOwedOnPlot = 0;
@@ -722,7 +732,20 @@ export class ReceiptsService {
       });
     }
 
+    const parsedPageSize = Math.min(Number(pageSize) || 10, 10);
+    const parsedPage = Math.max(1, Number(page) || 1);
+    const skip = Math.max(0, (parsedPage - 1) * parsedPageSize);
+    const take = parsedPageSize;
+
     const conditions: Prisma.Sql[] = [];
+
+    if (!isSuper) {
+      const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+      if (assigned.length === 0) {
+        return { ok: true, receipts: [], total: 0, page: parsedPage, pageSize: parsedPageSize };
+      }
+      conditions.push(Prisma.sql`p."blockId" IN (${Prisma.join(assigned)})`);
+    }
 
     if (statusFilter && statusFilter !== 'all') {
       const normalized = statusFilter === 'declined' ? 'rejected' : statusFilter;
@@ -745,11 +768,6 @@ export class ReceiptsService {
     const whereClause = conditions.length > 0
       ? Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`
       : Prisma.empty;
-
-    const parsedPageSize = Math.min(Number(pageSize) || 10, 10);
-    const parsedPage = Math.max(1, Number(page) || 1);
-    const skip = Math.max(0, (parsedPage - 1) * parsedPageSize);
-    const take = parsedPageSize;
 
     let total = 0;
     const enriched = await this.prisma.withScopedSession(session, async (tx) => {
@@ -1274,22 +1292,42 @@ export class ReceiptsService {
       });
     }
 
-    const receipt = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.receiptSubmission.findUnique({
+    const result = await this.prisma.withScopedSession(session, async (tx) => {
+      const row = await tx.receiptSubmission.findUnique({
         where: { id },
         select: {
           id: true,
           receiptFileUrl: true,
           customerId: true,
+          bookingId: true,
         },
       });
+      if (!row) return { receipt: null, blockId: null };
+      const bk = row.bookingId
+        ? await tx.booking.findUnique({
+            where: { id: row.bookingId },
+            select: { plot: { select: { blockId: true } } },
+          })
+        : null;
+      return { receipt: row, blockId: bk?.plot?.blockId ?? null };
     });
 
+    const receipt = result.receipt;
     if (!receipt) {
       throw new NotFoundException({
         error: 'RECEIPT_NOT_FOUND',
         message: 'Receipt submission not found.',
       });
+    }
+
+    if (session.role === 'sub_admin') {
+      const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+      if (!result.blockId || !assigned.includes(result.blockId)) {
+        throw new ForbiddenException({
+          error: 'FORBIDDEN_BLOCK',
+          message: 'You do not have administrative access to this plot block.',
+        });
+      }
     }
 
     if (session.role === 'customer' && receipt.customerId !== session.customerId) {
@@ -1507,6 +1545,22 @@ export class ReceiptsService {
             error: 'RECEIPT_NOT_FOUND',
             message: 'Receipt submission not found.',
           });
+        }
+
+        if (!isSuper) {
+          const preBooking = preReceipt.bookingId
+            ? await tx.booking.findUnique({
+                where: { id: preReceipt.bookingId },
+                select: { plot: { select: { blockId: true } } },
+              })
+            : null;
+          const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+          if (!preBooking?.plot?.blockId || !assigned.includes(preBooking.plot.blockId)) {
+            throw new ForbiddenException({
+              error: 'FORBIDDEN_BLOCK',
+              message: 'You do not have administrative access to this plot block.',
+            });
+          }
         }
 
         if (preReceipt.status !== 'pending') {
@@ -1766,6 +1820,7 @@ export class ReceiptsService {
             })
             .map((p) => ({
               id: p.id,
+              feeType: p.feeType,
               installmentNumber: p.installmentNumber,
               dueDate: p.dueDate ? new Date(p.dueDate) : null,
               amount: Number(p.amount),
@@ -1823,8 +1878,9 @@ export class ReceiptsService {
               finalAllocations.map(async (alloc: any) => {
                 const currentPr = paymentMap.get(alloc.paymentRecordId);
                 if (currentPr) {
-                  const newPaidAmount = Number(currentPr.paidAmount) + alloc.amountApplied;
-                  const newStatus = newPaidAmount >= Number(currentPr.amount) ? 'paid' : 'partially_paid';
+                  const newPaidAmount = Math.round((Number(currentPr.paidAmount || 0) + Number(alloc.amountApplied)) * 100) / 100;
+                  const targetAmount = Math.round(Number(currentPr.amount) * 100) / 100;
+                  const newStatus = newPaidAmount >= targetAmount ? 'paid' : 'partially_paid';
                   return tx.paymentRecord.update({
                     where: { id: currentPr.id },
                     data: {
@@ -2107,8 +2163,9 @@ export class ReceiptsService {
     session: any,
     idempotencyKey?: string,
   ) {
+    const isSuper = session.role === 'super_admin';
     const hasAuth = Boolean(session.permissions?.can_verify_receipts);
-    if (session.role !== 'super_admin' && !hasAuth) {
+    if (!isSuper && !hasAuth) {
       throw new ForbiddenException({
         error: 'FORBIDDEN',
         message: 'Only authorized administrators can cancel a receipt.',
@@ -2230,7 +2287,7 @@ export class ReceiptsService {
         },
       });
 
-      // ── 2. PRE-FETCH TO PREPARE LOCK ORDER ──────────────────────────────
+      // ── 2. PRE-FETCH TO PREPARE LOCK ORDER & SCOPE CHECK ───────────────────
       const preReceipt = await tx.receiptSubmission.findUnique({
         where: { id: receiptId },
         select: {
@@ -2238,6 +2295,9 @@ export class ReceiptsService {
           bookingId: true,
           paymentRecordId: true,
           status: true,
+          allocations: {
+            select: { paymentRecordId: true },
+          },
         },
       });
 
@@ -2248,7 +2308,23 @@ export class ReceiptsService {
         });
       }
 
-      // ── 3. STRICT LOCK ORDER: Booking → Payment → Receipt ──────────────
+      if (!isSuper) {
+        const preBooking = preReceipt.bookingId
+          ? await tx.booking.findUnique({
+              where: { id: preReceipt.bookingId },
+              select: { plot: { select: { blockId: true } } },
+            })
+          : null;
+        const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+        if (!preBooking?.plot?.blockId || !assigned.includes(preBooking.plot.blockId)) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN_BLOCK',
+            message: 'You do not have administrative access to this plot block.',
+          });
+        }
+      }
+
+      // ── 3. STRICT LOCK ORDER: Booking → Payment(s) sorted by id ASC → Receipt ─
       if (preReceipt.bookingId) {
         await tx.$executeRawUnsafe(
           `SELECT 1 FROM "Booking" WHERE id = $1 FOR UPDATE`,
@@ -2256,10 +2332,17 @@ export class ReceiptsService {
         );
       }
 
-      if (preReceipt.paymentRecordId) {
+      const paymentIdsToLock = Array.from(
+        new Set([
+          ...(preReceipt.paymentRecordId ? [preReceipt.paymentRecordId] : []),
+          ...((preReceipt.allocations || []).map((a) => a.paymentRecordId)),
+        ]),
+      ).sort();
+
+      for (const pid of paymentIdsToLock) {
         await tx.$executeRawUnsafe(
           `SELECT 1 FROM "PaymentRecord" WHERE id = $1 FOR UPDATE`,
-          preReceipt.paymentRecordId,
+          pid,
         );
       }
 
@@ -2284,7 +2367,7 @@ export class ReceiptsService {
         });
       }
 
-      // ── 4. 409 GUARDS ───────────────────────────────────────────────────
+      // ── 4. 409 GUARDS (ALL VALIDATION BEFORE ANY MUTATION) ──────────────
       // If status is pending, rejected, cancelled, replaced, or payment_reversed: return 409
       if (receipt.status !== 'verified') {
         throw new ConflictException({
@@ -2293,7 +2376,6 @@ export class ReceiptsService {
         });
       }
 
-      const now = new Date();
       const startOfToday = new Date();
       startOfToday.setHours(0, 0, 0, 0);
 
@@ -2301,65 +2383,24 @@ export class ReceiptsService {
         receipt.paymentKind === 'balloon' ||
         (receipt.allocations && receipt.allocations.length > 0);
 
-      let updatedPayment: any = null;
-
-      // ── 5. EXECUTE CANCELLATION & PAYMENT ROLLBACK ───────────────────────
-      // A. Receipt status becomes cancelled
-      const updatedReceipt = await tx.receiptSubmission.update({
-        where: { id: receiptId },
-        data: {
-          status: 'cancelled',
-          cancelledAt: now,
-          cancelledByAdminId: session.adminId || session.username,
-          cancellationReasonCode: dto.reasonCode,
-          cancellationReason: dto.reason.trim(),
-        },
-      });
+      let regularPayment: any = null;
+      const balloonPaymentMap = new Map<string, any>();
 
       if (isBalloonReceipt) {
-        // ── 5A. MULTI-INSTALLMENT BALLOON PAYMENT ROLLBACK ──────────────────
-        // Roll back every allocation originating from this balloon receipt
         const allocations = receipt.allocations || [];
         for (const alloc of allocations) {
-          const payment = await tx.paymentRecord.findUnique({
+          const p = await tx.paymentRecord.findUnique({
             where: { id: alloc.paymentRecordId },
           });
-          if (!payment) continue;
-
-          const remainingPaid = Math.max(
-            0,
-            Number(payment.paidAmount || 0) - Number(alloc.amountApplied),
-          );
-          const isOverdue = payment.dueDate ? new Date(payment.dueDate) < startOfToday : false;
-          const isFullyPaid = remainingPaid >= Number(payment.amount);
-          const newPaymentStatus = isFullyPaid
-            ? 'paid'
-            : remainingPaid > 0
-              ? 'partially_paid'
-              : isOverdue
-                ? 'overdue'
-                : 'pending';
-
-          const updated = await tx.paymentRecord.update({
-            where: { id: payment.id },
-            data: {
-              status: newPaymentStatus,
-              paidAmount: remainingPaid,
-              paidDate: remainingPaid > 0 ? payment.paidDate : null,
-              transactionRef: remainingPaid > 0 ? payment.transactionRef : null,
-            },
-          });
-
-          if (!updatedPayment) {
-            updatedPayment = updated;
+          if (!p) {
+            throw new ConflictException({
+              error: 'PAYMENT_RECORD_NOT_FOUND',
+              message: `Associated payment record ${alloc.paymentRecordId} not found.`,
+            });
           }
-        }
-
-        if (!updatedPayment) {
-          updatedPayment = { id: receiptId, status: 'cancelled', paidAmount: 0 };
+          balloonPaymentMap.set(alloc.paymentRecordId, p);
         }
       } else {
-        // ── 5B. REGULAR SINGLE-BILL RECEIPT ROLLBACK ────────────────────────
         if (!receipt.paymentRecordId) {
           throw new ConflictException({
             error: 'NO_PAYMENT_RECORD',
@@ -2431,6 +2472,77 @@ export class ReceiptsService {
           });
         }
 
+        regularPayment = payment;
+      }
+
+      // ── 5. EXECUTE CANCELLATION & PAYMENT ROLLBACK ───────────────────────
+      // A. Receipt status becomes cancelled FIRST, synchronized to DB UTC clock so
+      //    trg_payment_record_financial_guard() reliably detects it in both regular & balloon paths.
+      const [{ dbUtcNow }] = await tx.$queryRaw<Array<{ dbUtcNow: Date }>>`
+        SELECT (clock_timestamp() AT TIME ZONE 'UTC') AS "dbUtcNow"
+      `;
+      const now = dbUtcNow || new Date();
+
+      const updatedReceipt = await tx.receiptSubmission.update({
+        where: { id: receiptId },
+        data: {
+          status: 'cancelled',
+          cancelledAt: now,
+          cancelledByAdminId: session.adminId || session.username,
+          cancellationReasonCode: dto.reasonCode,
+          cancellationReason: dto.reason.trim(),
+        },
+      });
+      await tx.$executeRaw`
+        UPDATE public."ReceiptSubmission"
+        SET "cancelledAt" = (clock_timestamp() AT TIME ZONE 'UTC')
+        WHERE id = ${receiptId}
+      `;
+
+      let updatedPayment: any = null;
+
+      if (isBalloonReceipt) {
+        // ── 5A. MULTI-INSTALLMENT BALLOON PAYMENT ROLLBACK ──────────────────
+        const allocations = receipt.allocations || [];
+        for (const alloc of allocations) {
+          const payment = balloonPaymentMap.get(alloc.paymentRecordId);
+          if (!payment) continue;
+
+          const remainingPaid = Math.max(
+            0,
+            Number(payment.paidAmount || 0) - Number(alloc.amountApplied),
+          );
+          const isOverdue = payment.dueDate ? new Date(payment.dueDate) < startOfToday : false;
+          const isFullyPaid = remainingPaid >= Number(payment.amount);
+          const newPaymentStatus = isFullyPaid
+            ? 'paid'
+            : remainingPaid > 0
+              ? 'partially_paid'
+              : isOverdue
+                ? 'overdue'
+                : 'pending';
+
+          const updated = await tx.paymentRecord.update({
+            where: { id: payment.id },
+            data: {
+              status: newPaymentStatus,
+              paidAmount: remainingPaid,
+              paidDate: remainingPaid > 0 ? payment.paidDate : null,
+              transactionRef: remainingPaid > 0 ? payment.transactionRef : null,
+            },
+          });
+
+          if (!updatedPayment) {
+            updatedPayment = updated;
+          }
+        }
+
+        if (!updatedPayment) {
+          updatedPayment = { id: receiptId, status: 'cancelled', paidAmount: 0 };
+        }
+      } else {
+        // ── 5B. REGULAR SINGLE-BILL RECEIPT ROLLBACK ────────────────────────
+        const payment = regularPayment;
         const isOverdue = payment.dueDate ? new Date(payment.dueDate) < startOfToday : false;
         const remainingPaid = Math.max(0, Number(payment.paidAmount || 0) - Number(receipt.amount));
         const isFullyPaid = remainingPaid >= Number(payment.amount);
@@ -2593,11 +2705,12 @@ export class ReceiptsService {
     }
 
     const receipt = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.receiptSubmission.findUnique({
+      const row = await tx.receiptSubmission.findUnique({
         where: { id: receiptId },
         select: {
           id: true,
           status: true,
+          bookingId: true,
           customerId: true,
           customer: {
             select: {
@@ -2609,6 +2722,14 @@ export class ReceiptsService {
           },
         },
       });
+      if (!row) return null;
+      const bk = row.bookingId
+        ? await tx.booking.findUnique({
+            where: { id: row.bookingId },
+            select: { plot: { select: { blockId: true } } },
+          })
+        : null;
+      return { ...row, blockId: bk?.plot?.blockId ?? null };
     });
 
     if (!receipt) {
@@ -2616,6 +2737,16 @@ export class ReceiptsService {
         error: 'RECEIPT_NOT_FOUND',
         message: 'Receipt submission not found.',
       });
+    }
+
+    if (!isSuper) {
+      const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+      if (!receipt.blockId || !assigned.includes(receipt.blockId)) {
+        throw new ForbiddenException({
+          error: 'FORBIDDEN_BLOCK',
+          message: 'You do not have administrative access to this plot block.',
+        });
+      }
     }
 
     if (receipt.status !== 'pending') {
@@ -3223,6 +3354,7 @@ export class ReceiptsService {
 
     const paymentRows: PaymentRecordRow[] = pendingPayments.map((p) => ({
       id: p.id,
+      feeType: p.feeType,
       installmentNumber: p.installmentNumber,
       dueDate: p.dueDate ? new Date(p.dueDate) : null,
       amount: Number(p.amount),
@@ -3230,18 +3362,22 @@ export class ReceiptsService {
       status: p.status,
     }));
 
-    const totalOutstanding = paymentRows.reduce((sum, r) => sum + (r.amount - r.paidAmount), 0);
+    const roundPkr = (val: number) => Math.round((Number(val) || 0) * 100) / 100;
+    const enteredAmount = roundPkr(dto.amount);
+    const totalOutstanding = roundPkr(
+      paymentRows.reduce((sum, r) => sum + Math.max(0, Math.round(r.amount * 100) - Math.round(r.paidAmount * 100)), 0) / 100,
+    );
     const firstUnpaidBill = paymentRows[0];
-    const minAmount = firstUnpaidBill.amount - firstUnpaidBill.paidAmount;
+    const minAmount = roundPkr(Math.max(0, Math.round(firstUnpaidBill.amount * 100) - Math.round(firstUnpaidBill.paidAmount * 100)) / 100);
 
-    if (dto.amount < minAmount) {
+    if (enteredAmount < minAmount) {
       throw new BadRequestException({
         error: 'AMOUNT_BELOW_MINIMUM',
         message: `The minimum amount is the current unpaid installment of PKR ${minAmount.toLocaleString()}.`,
       });
     }
 
-    if (dto.amount > totalOutstanding) {
+    if (enteredAmount > totalOutstanding) {
       throw new BadRequestException({
         error: 'AMOUNT_EXCEEDS_BALANCE',
         message: `Amount exceeds the total remaining balance on the plot (PKR ${totalOutstanding.toLocaleString()}).`,
@@ -3249,7 +3385,7 @@ export class ReceiptsService {
     }
 
     // Shared balloon allocation engine
-    const engineResult = allocateBalloon(dto.amount, paymentRows);
+    const engineResult = allocateBalloon(enteredAmount, paymentRows);
     if (engineResult.error) {
       throw new BadRequestException({
         error: 'ALLOCATION_ENGINE_ERROR',
@@ -3257,7 +3393,7 @@ export class ReceiptsService {
       });
     }
 
-    const isBalloon = dto.amount > minAmount;
+    const isBalloon = enteredAmount > minAmount;
     const paymentKind = isBalloon ? 'balloon' : 'regular';
     const depositoryBank = dto.paymentMethod === 'cash' ? 'Cash Counter / Society Desk' : (dto.bankName?.trim() || 'Bank');
     const txnRef = dto.transactionRef?.trim() || (dto.paymentMethod === 'cash' ? `CASH-${Date.now().toString().slice(-6)}` : `MANUAL-${Date.now().toString().slice(-6)}`);
@@ -3308,6 +3444,49 @@ export class ReceiptsService {
   // ──────────────────────────────────────────────────────────────────────────
   // STANDALONE MANUAL PAYMENT RECEIPTS (MEMBER-INDEPENDENT)
   // ──────────────────────────────────────────────────────────────────────────
+
+  private async getAssignedBlockNamesForSubAdmin(tx: any, session: any): Promise<string[] | null> {
+    if (
+      session.role !== 'sub_admin' ||
+      !Array.isArray(session.assignedBlocks) ||
+      !tx.block?.findMany
+    ) {
+      return null;
+    }
+    if (session.assignedBlocks.length === 0) {
+      return [];
+    }
+    const blocks = await tx.block.findMany({
+      where: { id: { in: session.assignedBlocks } },
+      select: { name: true },
+    });
+    return blocks.map((b: any) => String(b.name || '').trim()).filter(Boolean);
+  }
+
+  private async assertManualReceiptInSubAdminScope(
+    tx: any,
+    session: any,
+    blockName: string | null | undefined,
+    issuedByAdminId?: string,
+    errorMessage = 'You do not have administrative access to this manual receipt.',
+  ): Promise<void> {
+    const assignedBlockNames = await this.getAssignedBlockNamesForSubAdmin(tx, session);
+    if (assignedBlockNames === null) return;
+
+    const subAdminId = session.adminId || session.username;
+    const isIssuer = Boolean(issuedByAdminId && issuedByAdminId === subAdminId);
+    const cleanBlock = String(blockName || '').trim().toLowerCase();
+    const inAssignedBlock = Boolean(
+      cleanBlock && assignedBlockNames.some((n) => n.toLowerCase() === cleanBlock),
+    );
+
+    if (!isIssuer && !inAssignedBlock) {
+      throw new ForbiddenException({
+        error: 'FORBIDDEN_BLOCK',
+        message: errorMessage,
+      });
+    }
+  }
 
   /**
    * Issue a standalone Manual Payment Receipt.
@@ -3390,6 +3569,16 @@ export class ReceiptsService {
     const requestHash = crypto.createHash('sha256').update(JSON.stringify(dto)).digest('hex');
 
     return await this.prisma.withScopedSession(session, async (tx) => {
+      if (dto.blockName?.trim()) {
+        await this.assertManualReceiptInSubAdminScope(
+          tx,
+          session,
+          dto.blockName,
+          undefined,
+          'You cannot issue manual receipts for an unassigned block.',
+        );
+      }
+
       // 1. Check idempotency
       let idempRow = await tx.receiptApprovalIdempotency.findUnique({
         where: { key: cleanIdempotencyKey },
@@ -3696,6 +3885,20 @@ export class ReceiptsService {
     }
 
     return await this.prisma.withScopedSession(session, async (tx) => {
+      const assignedBlockNames = await this.getAssignedBlockNamesForSubAdmin(tx, session);
+      if (assignedBlockNames !== null) {
+        const scopeOr: any[] = [{ issuedByAdminId: session.adminId || session.username }];
+        if (assignedBlockNames.length > 0) {
+          scopeOr.push({ blockName: { in: assignedBlockNames, mode: 'insensitive' } });
+        }
+        if (where.OR) {
+          where.AND = [{ OR: scopeOr }, { OR: where.OR }];
+          delete where.OR;
+        } else {
+          where.OR = scopeOr;
+        }
+      }
+
       const [total, data] = await Promise.all([
         tx.manualReceipt.count({ where }),
         tx.manualReceipt.findMany({
@@ -3765,6 +3968,13 @@ export class ReceiptsService {
         });
       }
 
+      await this.assertManualReceiptInSubAdminScope(
+        tx,
+        session,
+        receipt.blockName,
+        receipt.issuedByAdminId,
+      );
+
       return receipt;
     });
   }
@@ -3819,6 +4029,14 @@ export class ReceiptsService {
       if (!receipt) {
         throw new NotFoundException({ error: 'NOT_FOUND', message: `Manual receipt with ID ${id} not found.` });
       }
+
+      await this.assertManualReceiptInSubAdminScope(
+        tx,
+        session,
+        receipt.blockName,
+        receipt.issuedByAdminId,
+        'You do not have administrative access to cancel this manual receipt.',
+      );
 
       if (receipt.status === 'cancelled') {
         throw new ConflictException({ error: 'ALREADY_CANCELLED', message: 'This manual receipt has already been cancelled.' });

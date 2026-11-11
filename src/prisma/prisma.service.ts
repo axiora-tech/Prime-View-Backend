@@ -111,11 +111,17 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     session: ScopedSession,
     callback: (tx: Prisma.TransactionClient) => Promise<T>
   ): Promise<T> {
-    // P2-03: Security Guard — reject role === 'system_sweep' unless source === 'sweep'
+    // P2-03: Security Guard — reject internal-only roles unless invoked from trusted source
     if (session.role === 'system_sweep' && session.source !== 'sweep') {
       throw new ForbiddenException({
         error: 'UNAUTHORIZED_SYSTEM_ROLE',
         message: 'system_sweep role can only be invoked by internal daemon worker',
+      });
+    }
+    if (session.role === 'system_auth' && session.source !== 'auth_internal') {
+      throw new ForbiddenException({
+        error: 'UNAUTHORIZED_SYSTEM_ROLE',
+        message: 'system_auth role can only be invoked by internal authentication handlers',
       });
     }
 

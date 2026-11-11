@@ -1378,6 +1378,15 @@ export class CustomersService {
       }
 
       plot = booking.plot;
+      if (session.role === 'sub_admin') {
+        const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+        if (!plot?.blockId || !assigned.includes(plot.blockId)) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN_BLOCK',
+            message: 'You do not have administrative access to this plot block.',
+          });
+        }
+      }
       let passwordHash = '';
       if (isMergeConfirmed && existingMemberWithCnic.passwordHash) {
         passwordHash = existingMemberWithCnic.passwordHash;
@@ -2753,11 +2762,27 @@ export class CustomersService {
     }
 
     const customer = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.customer.findUnique({ where: { id } });
+      return tx.customer.findUnique({
+        where: { id },
+        include: { bookings: { select: { plot: { select: { blockId: true } } } } },
+      });
     });
 
     if (!customer) {
       throw new NotFoundException({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer record not found.' });
+    }
+
+    if (!isSuper) {
+      const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+      const inAssignedBlock = (customer.bookings || []).some(
+        (b: any) => b.plot?.blockId && assigned.includes(b.plot.blockId),
+      );
+      if (!inAssignedBlock) {
+        throw new ForbiddenException({
+          error: 'OUT_OF_SCOPE',
+          message: 'Customer does not belong to your assigned blocks.',
+        });
+      }
     }
 
     const reasonTrimmed = dto.reason.trim();
@@ -2830,11 +2855,27 @@ export class CustomersService {
     }
 
     const customer = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.customer.findUnique({ where: { id } });
+      return tx.customer.findUnique({
+        where: { id },
+        include: { bookings: { select: { plot: { select: { blockId: true } } } } },
+      });
     });
 
     if (!customer) {
       throw new NotFoundException({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer record not found.' });
+    }
+
+    if (!isSuper) {
+      const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+      const inAssignedBlock = (customer.bookings || []).some(
+        (b: any) => b.plot?.blockId && assigned.includes(b.plot.blockId),
+      );
+      if (!inAssignedBlock) {
+        throw new ForbiddenException({
+          error: 'OUT_OF_SCOPE',
+          message: 'Customer does not belong to your assigned blocks.',
+        });
+      }
     }
 
     const newStatus = dto.action === 'suspend' ? 'suspended' : 'active';
