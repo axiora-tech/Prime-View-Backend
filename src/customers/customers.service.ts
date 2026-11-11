@@ -3095,21 +3095,35 @@ export class CustomersService {
             message: 'Customer CNIC must be exactly 13 digits.',
           });
         }
-        const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
-        const dup = await this.prisma.withScopedSession(session, async (tx) => {
-          return tx.customer.findFirst({
-            where: {
-              id: { not: id },
-              OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
-            },
-          });
-        });
-        if (dup) {
-          throw new BadRequestException({
-            error: 'DUPLICATE_CNIC',
-            message: `This CNIC belongs to ${dup.fullName} (${dup.membershipNo || 'No membership #'}).`,
+        const existingCnicDigits = (existing.cnic || '').replace(/\D/g, '');
+        if (session.role !== 'super_admin' && cleanCnic !== existingCnicDigits) {
+          throw new ForbiddenException({
+            error: 'FORBIDDEN',
+            message: 'Only super administrators can modify a customer CNIC.',
           });
         }
+        if (session.role === 'super_admin') {
+          const formattedCnic = `${cleanCnic.slice(0, 5)}-${cleanCnic.slice(5, 12)}-${cleanCnic.slice(12)}`;
+          const dup = await this.prisma.withScopedSession(session, async (tx) => {
+            return tx.customer.findFirst({
+              where: {
+                id: { not: id },
+                OR: [{ cnic: cleanCnic }, { cnic: formattedCnic }],
+              },
+            });
+          });
+          if (dup) {
+            throw new BadRequestException({
+              error: 'DUPLICATE_CNIC',
+              message: `This CNIC belongs to ${dup.fullName} (${dup.membershipNo || 'No membership #'}).`,
+            });
+          }
+        }
+      } else if (session.role !== 'super_admin' && existing.cnic) {
+        throw new ForbiddenException({
+          error: 'FORBIDDEN',
+          message: 'Only super administrators can clear or modify a customer CNIC.',
+        });
       }
     }
 
@@ -3137,7 +3151,7 @@ export class CustomersService {
           fatherOrHusbandName: dto.fatherOrHusbandName !== undefined ? dto.fatherOrHusbandName.trim() : undefined,
           nokName: dto.nokName !== undefined ? dto.nokName.trim() : undefined,
           nokCnic: cleanNokCnic !== undefined ? cleanNokCnic : undefined,
-          cnic: cleanCnic !== undefined ? cleanCnic : undefined,
+          cnic: session.role === 'super_admin' && cleanCnic !== undefined ? cleanCnic : undefined,
         },
       });
 
