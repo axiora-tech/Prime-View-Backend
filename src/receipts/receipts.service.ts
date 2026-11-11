@@ -3627,16 +3627,23 @@ export class ReceiptsService {
 
       const customCandidate = dto.slipNumber?.trim();
       if (customCandidate) {
-        const inSubmissions = await tx.receiptSubmission.findUnique({
-          where: { slipNumber: customCandidate },
-          select: { id: true },
+        const inSubmissions = await tx.receiptSubmission.findFirst({
+          where: { slipNumber: { equals: customCandidate, mode: 'insensitive' } },
+          select: { id: true, slipNumber: true },
         });
-        const inManual = await tx.manualReceipt.findUnique({
-          where: { slipNumber: customCandidate },
-          select: { id: true },
+        const inManual = await tx.manualReceipt.findFirst({
+          where: { slipNumber: { equals: customCandidate, mode: 'insensitive' } },
+          select: { id: true, slipNumber: true },
         });
+        const inReservations =
+          typeof (tx.receiptNumberReservation as any).findFirst === 'function'
+            ? await tx.receiptNumberReservation.findFirst({
+                where: { slipNumber: { equals: customCandidate, mode: 'insensitive' } },
+                select: { id: true, slipNumber: true },
+              })
+            : null;
 
-        if (inSubmissions || inManual) {
+        if (inSubmissions || inManual || inReservations) {
           throw new ConflictException({
             error: 'SLIP_NUMBER_ALREADY_EXISTS',
             message: `Slip number ${customCandidate} is already in use. Please provide a unique number or leave empty to auto-generate.`,
@@ -3881,6 +3888,8 @@ export class ReceiptsService {
         { memberName: { contains: q, mode: 'insensitive' } },
         { cnic: { contains: q, mode: 'insensitive' } },
         { transactionReference: { contains: q, mode: 'insensitive' } },
+        { membershipNumber: { contains: q, mode: 'insensitive' } },
+        { plotNumber: { contains: q, mode: 'insensitive' } },
       ];
     }
 
@@ -3906,18 +3915,39 @@ export class ReceiptsService {
           select: {
             id: true,
             slipNumber: true,
+            slipNumberFormatVersion: true,
+            securityHash: true,
+            verificationToken: true,
+            qrTarget: true,
+            status: true,
             receiptDate: true,
-            memberName: true,
-            amount: true,
             paymentMode: true,
             bankName: true,
             transactionReference: true,
+            depositDate: true,
+            memberName: true,
+            fatherOrHusbandName: true,
+            cnic: true,
+            membershipNumber: true,
+            bookingOrFileNumber: true,
+            plotNumber: true,
+            blockName: true,
+            plotSize: true,
+            plotType: true,
             paymentCategory: true,
             otherCategoryLabel: true,
+            membershipPlan: true,
+            onAccountOf: true,
+            amount: true,
+            amountInWords: true,
+            issuedByAdminId: true,
             issuedByName: true,
-            status: true,
-            createdAt: true,
+            issuedAt: true,
             cancelledAt: true,
+            cancelReason: true,
+            cancelledByAdminId: true,
+            createdAt: true,
+            updatedAt: true,
           },
           orderBy: { createdAt: 'desc' },
           skip,

@@ -106,6 +106,18 @@ describe('Manual Receipts Backend Test Suite', () => {
           findFirst: async () => null,
         },
         receiptNumberReservation: {
+          findFirst: async ({ where }: any) => {
+            if (where?.slipNumber?.equals) {
+              const term = where.slipNumber.equals.toLowerCase();
+              const r = reservationsStore.find((x) => String(x.slipNumber || '').toLowerCase() === term);
+              return r ? { ...r } : null;
+            }
+            if (where?.slipNumber) {
+              const r = reservationsStore.find((x) => x.slipNumber === where.slipNumber);
+              return r ? { ...r } : null;
+            }
+            return null;
+          },
           create: async ({ data }: any) => {
             const row = { id: `res-${reservationsStore.length + 1}`, ...data };
             reservationsStore.push(row);
@@ -523,6 +535,59 @@ describe('Manual Receipts Backend Test Suite', () => {
     // Search by member name
     const listSearch = await realService.getManualReceipts({ search: 'Kokab' }, superAdminSession);
     assert.ok(listSearch.data.some((r: any) => r.memberName.includes('Kokab')));
+  });
+
+  test('7. Duplicate custom slip number validation rejects exact, whitespace, and case variants with 409', async () => {
+    const issued: any = await realService.createManualReceipt(
+      {
+        slipNumber: 'PC1153899239853062',
+        memberName: 'Zafrana Pirzaman',
+        cnic: '13101-1234567-0',
+        plotNumber: '89',
+        blockName: 'Overseas Block',
+        plotSize: '10 marla (35x70)',
+        plotType: 'Residential',
+        receiptDate: '2026-10-27',
+        paymentMode: 'Bank',
+        bankName: 'Bank Alfalah Limited',
+        transactionReference: 'PC1153899239853062',
+        amount: 1225000,
+        paymentCategory: 'Installment',
+        onAccountOf: 'Down Payment',
+      } as any,
+      superAdminSession,
+      'idemp-dup-custom-1'
+    );
+    assert.equal(issued.slipNumber, 'PC1153899239853062');
+
+    // Exact, trimmed, and lowercase variants must all reject with HTTP 409 SLIP_NUMBER_ALREADY_EXISTS
+    for (const candidate of ['PC1153899239853062', '  PC1153899239853062  ', 'pc1153899239853062']) {
+      await assert.rejects(
+        async () => {
+          await realService.createManualReceipt(
+            {
+              slipNumber: candidate,
+              memberName: 'Another Member',
+              receiptDate: '2026-10-27',
+              paymentMode: 'Cash',
+              amount: 50000,
+              paymentCategory: 'Installment',
+              onAccountOf: 'Test duplicate',
+            } as any,
+            superAdminSession,
+            `idemp-dup-custom-${candidate.trim()}-${Math.random()}`
+          );
+        },
+        (err: any) => err.status === 409 && err.response?.error === 'SLIP_NUMBER_ALREADY_EXISTS'
+      );
+    }
+
+    // Confirm listing finds the custom slip with full display fields
+    const bySlip = await realService.getManualReceipts({ search: 'PC1153899239853062', status: 'all' }, superAdminSession);
+    assert.equal(bySlip.data.length, 1);
+    assert.equal(bySlip.data[0].slipNumber, 'PC1153899239853062');
+    assert.equal(bySlip.data[0].plotNumber, '89');
+    assert.equal(bySlip.data[0].blockName, 'Overseas Block');
   });
 });
 
