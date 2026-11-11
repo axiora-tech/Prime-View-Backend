@@ -638,27 +638,37 @@ export class AdminService {
     }
 
     const targetUser = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.adminUser.findUnique({
+      const user = await tx.adminUser.findUnique({
         where: { id: adminId },
         include: { assignments: true },
       });
-    });
 
-    if (!targetUser) {
-      throw new NotFoundException({
-        error: 'SUB_ADMIN_NOT_FOUND',
-        message: 'Sub-admin user not found.',
+      if (!user) {
+        throw new NotFoundException({
+          error: 'SUB_ADMIN_NOT_FOUND',
+          message: 'Sub-admin user not found.',
+        });
+      }
+
+      if (user.role === 'super_admin') {
+        throw new BadRequestException({
+          error: 'CANNOT_DELETE_SUPER_ADMIN',
+          message: 'Super Administrator accounts cannot be deleted.',
+        });
+      }
+
+      const linkedBookingRequests = await tx.bookingRequest.count({
+        where: { requestedByAdminId: adminId },
       });
-    }
 
-    if (targetUser.role === 'super_admin') {
-      throw new BadRequestException({
-        error: 'CANNOT_DELETE_SUPER_ADMIN',
-        message: 'Super Administrator accounts cannot be deleted.',
-      });
-    }
+      if (linkedBookingRequests > 0) {
+        throw new ConflictException({
+          error: 'SUB_ADMIN_HAS_BOOKING_REQUESTS',
+          message:
+            'This administrator cannot be deleted while linked booking requests exist. Suspend the account instead to preserve booking-request attribution.',
+        });
+      }
 
-    await this.prisma.withScopedSession(session, async (tx) => {
       // 1. Delete associated block assignments
       await tx.blockAssignment.deleteMany({
         where: { adminId },
@@ -678,15 +688,17 @@ export class AdminService {
           action: 'SUB_ADMIN_DELETED',
           entityType: 'sub_admin',
           entityId: adminId,
-          details: `Deleted sub-admin ${targetUser.fullName} (@${targetUser.username})`,
+          details: `Deleted sub-admin ${user.fullName} (@${user.username})`,
           oldValue: {
-            username: targetUser.username,
-            fullName: targetUser.fullName,
-            email: targetUser.email,
-            assignedBlocks: targetUser.assignments.map((a) => a.blockId),
+            username: user.username,
+            fullName: user.fullName,
+            email: user.email,
+            assignedBlocks: user.assignments.map((a) => a.blockId),
           },
         },
       });
+
+      return user;
     });
 
     await this.realtime.broadcast('sub_admins', 'SUB_ADMIN_DELETED', {
