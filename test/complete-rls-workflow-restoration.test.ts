@@ -193,11 +193,11 @@ describe('Complete RLS Restoration, Precision & Workflow E2E Suite', () => {
       // Synthetic 'rls-rest-' rows only: bypass append-only retention triggers for isolated test teardown
       await tx.$executeRawUnsafe(`SET LOCAL session_replication_role = 'replica'`);
       await tx.paymentAllocation.deleteMany({
-        where: { receipt: { bookingId: ids.booking114 } },
+        where: { receipt: { bookingId: { startsWith: prefix } } },
       });
       const testReceiptIds = (
         await tx.receiptSubmission.findMany({
-          where: { bookingId: ids.booking114 },
+          where: { bookingId: { startsWith: prefix } },
           select: { id: true },
         })
       ).map((r) => r.id);
@@ -218,7 +218,7 @@ describe('Complete RLS Restoration, Precision & Workflow E2E Suite', () => {
         },
       });
       await tx.receiptSubmission.deleteMany({
-        where: { bookingId: ids.booking114 },
+        where: { bookingId: { startsWith: prefix } },
       });
       await tx.customerDocument.deleteMany({
         where: { customerId: { startsWith: prefix } },
@@ -582,6 +582,28 @@ describe('Complete RLS Restoration, Precision & Workflow E2E Suite', () => {
     const m7 = await rawPrisma.paymentRecord.findUnique({ where: { id: `${prefix}pay-m7` } });
     assert.equal(m7?.status, 'partially_paid');
     assert.equal(Number(m7?.paidAmount), 644466.34);
+
+    // Verify ReceiptSubmission verification artifacts + PaymentAllocation paisa sums + PaymentRecord paidDate/transactionRef
+    const regRow = await rawPrisma.receiptSubmission.findUnique({ where: { id: regular.receipt.id } });
+    assert.ok(regRow?.slipNumber, 'regular manual receipt must mint slipNumber');
+    assert.ok(regRow?.integrityHash, 'regular manual receipt must mint integrityHash');
+    assert.ok(regRow?.hashKeyVersion, 'regular manual receipt must record hashKeyVersion');
+    assert.equal(regRow?.verifiedByAdminId, ids.subAdminBlkA);
+    assert.ok(m1?.paidDate instanceof Date, 'regular PaymentRecord must record paidDate');
+    assert.equal(m1?.transactionRef, 'RLS-REG-114');
+
+    assert.equal(regRow?.paymentRecordId, `${prefix}pay-m1`);
+    const regAllocCount = await rawPrisma.paymentAllocation.count({ where: { receiptId: regular.receipt.id } });
+    assert.equal(regAllocCount, 0, 'regular payment links directly via paymentRecordId with 0 PaymentAllocation rows');
+
+    const balRow = await rawPrisma.receiptSubmission.findUnique({ where: { id: balloon.receipt.id } });
+    assert.ok(balRow?.slipNumber, 'balloon manual receipt must mint slipNumber');
+    assert.ok(balRow?.integrityHash, 'balloon manual receipt must mint integrityHash');
+    assert.equal(balRow?.verifiedByAdminId, ids.subAdminBlkA);
+    const balAllocs = await rawPrisma.paymentAllocation.findMany({ where: { receiptId: balloon.receipt.id } });
+    assert.equal(balAllocs.length, 7, 'balloon PaymentAllocation rows must cover all 7 remaining bills');
+    const balAllocSum = balAllocs.reduce((s, a) => s + Math.round(Number(a.amountApplied) * 100), 0);
+    assert.equal(balAllocSum, 955002189, 'balloon PaymentAllocation sum must equal 9,550,021.89 in paisa');
   });
 
   it('3. Plot, Reservation & MeService RLS restore authorized workflows and block cross-block mutations', async () => {
@@ -857,6 +879,291 @@ describe('Complete RLS Restoration, Precision & Workflow E2E Suite', () => {
       consent: true,
     });
     assert.equal(inqRes.ok, true);
+  });
+
+  it('7. super_admin regular/balloon manual payments and narrowed ReceiptSubmission INSERT negative RLS checks', async () => {
+    const cust2Id = `${prefix}cust-2`;
+    const plotSaId = `${prefix}plot-sa`;
+    const bookingSaId = `${prefix}book-sa`;
+    const baseDate = new Date('2026-12-15T00:00:00Z');
+
+    await rawPrisma.customer.create({
+      data: {
+        id: cust2Id,
+        membershipNo: 'PV-2026-RLS-OTHER',
+        fullName: 'Other Customer',
+        cnic: '35202-0000002-2',
+        phone: '03001112244',
+        email: 'rls-cust2@test.local',
+        city: 'Lahore',
+        registrationStatus: 'complete',
+        accountStatus: 'active',
+      },
+    });
+    await rawPrisma.plot.create({
+      data: {
+        id: plotSaId,
+        plotNumber: '117-SA',
+        plotType: '10_marla',
+        blockId: ids.blkA,
+        category: PlotCategory.residential,
+        size: '10 Marla',
+        price: 150001.0,
+        status: PlotStatus.booked,
+        currentOwnerId: cust2Id,
+      },
+    });
+    await rawPrisma.booking.create({
+      data: {
+        id: bookingSaId,
+        customerId: cust2Id,
+        plotId: plotSaId,
+        paymentType: 'installment',
+        status: 'completed',
+        registrationStatus: 'complete',
+        createdByAdminId: ids.superAdmin,
+      },
+    });
+    await rawPrisma.paymentRecord.createMany({
+      data: [
+        {
+          id: `${prefix}sa-m1`,
+          bookingId: bookingSaId,
+          feeType: 'plot_installment',
+          installmentNumber: 1,
+          dueDate: new Date(baseDate.getTime() + 1 * 86400000),
+          amount: 50000.25,
+          paidAmount: 0,
+          status: 'pending',
+        },
+        {
+          id: `${prefix}sa-m2`,
+          bookingId: bookingSaId,
+          feeType: 'plot_installment',
+          installmentNumber: 2,
+          dueDate: new Date(baseDate.getTime() + 2 * 86400000),
+          amount: 60000.5,
+          paidAmount: 0,
+          status: 'pending',
+        },
+        {
+          id: `${prefix}sa-m3`,
+          bookingId: bookingSaId,
+          feeType: 'plot_installment',
+          installmentNumber: 3,
+          dueDate: new Date(baseDate.getTime() + 3 * 86400000),
+          amount: 40000.25,
+          paidAmount: 0,
+          status: 'pending',
+        },
+      ],
+    });
+
+    // 7a. super_admin regular manual payment (exact 50000.25)
+    const saReg: any = await receiptsService.recordManualPayment(
+      {
+        customerId: cust2Id,
+        plotId: plotSaId,
+        amount: 50000.25,
+        paymentDate: '2026-11-11',
+        paymentMethod: 'cash',
+        transactionRef: 'SA-REG-117',
+      },
+      sessions.superAdmin,
+      'idemp-sa-reg-117',
+    );
+    assert.equal(saReg.ok, true);
+    assert.equal(saReg.receipt.status, 'verified');
+    const saRegRow = await rawPrisma.receiptSubmission.findUnique({ where: { id: saReg.receipt.id } });
+    assert.ok(saRegRow?.slipNumber);
+    assert.ok(saRegRow?.integrityHash);
+    assert.equal(saRegRow?.verifiedByAdminId, ids.superAdmin);
+
+    const saM1 = await rawPrisma.paymentRecord.findUnique({ where: { id: `${prefix}sa-m1` } });
+    assert.equal(saM1?.status, 'paid');
+    assert.equal(Number(saM1?.paidAmount), 50000.25);
+
+    assert.equal(saRegRow?.paymentRecordId, `${prefix}sa-m1`);
+    assert.ok(saM1?.paidDate instanceof Date);
+    assert.equal(saM1?.transactionRef, 'SA-REG-117');
+    const saRegAllocCount = await rawPrisma.paymentAllocation.count({
+      where: { receiptId: saReg.receipt.id },
+    });
+    assert.equal(saRegAllocCount, 0);
+
+    // 7b. super_admin balloon manual payment across remaining 2 bills (60000.50 + 40000.25 = 100000.75)
+    const saBal: any = await receiptsService.recordManualPayment(
+      {
+        customerId: cust2Id,
+        plotId: plotSaId,
+        amount: 100000.75,
+        paymentDate: '2026-11-11',
+        paymentMethod: 'bank',
+        bankName: 'HBL',
+        transactionRef: 'SA-BAL-117',
+      },
+      sessions.superAdmin,
+      'idemp-sa-bal-117',
+    );
+    assert.equal(saBal.ok, true);
+    assert.equal(saBal.receipt.status, 'verified');
+    const saBalAllocs = await rawPrisma.paymentAllocation.findMany({
+      where: { receiptId: saBal.receipt.id },
+    });
+    assert.equal(saBalAllocs.length, 2);
+    assert.equal(
+      saBalAllocs.reduce((s, a) => s + Math.round(Number(a.amountApplied) * 100), 0),
+      10000075,
+    );
+
+    // 7c. Negative: sub_admin with can_book + can_create_customer but WITHOUT can_verify_receipts is blocked by service AND narrowed RLS INSERT policy
+    const subBookNoVerify = {
+      adminId: ids.subAdminBlkA,
+      username: 'rls_sub_a_noverify',
+      fullName: 'Book Only Officer',
+      role: 'sub_admin',
+      permissions: {
+        can_book: true,
+        can_create_customer: true,
+        can_verify_receipts: false,
+      },
+      assignedBlocks: [ids.blkA],
+    };
+    await assert.rejects(
+      () =>
+        receiptsService.recordManualPayment(
+          {
+            customerId: ids.cust1,
+            plotId: ids.plot114,
+            amount: 1000,
+            paymentDate: '2026-11-11',
+            paymentMethod: 'cash',
+          },
+          subBookNoVerify,
+          'idemp-neg-noverify',
+        ),
+    );
+    await assert.rejects(
+      () =>
+        prismaService.withScopedSession(subBookNoVerify as any, async (tx) =>
+          tx.receiptSubmission.create({
+            data: {
+              id: `${prefix}rcpt-neg-noverify`,
+              customerId: ids.cust1,
+              bookingId: ids.booking114,
+              depositoryBank: 'CASH',
+              transactionRef: 'NEG-NOVERIFY',
+              paymentDate: new Date('2026-11-11T00:00:00Z'),
+              amount: 1000,
+              paymentKind: 'regular',
+              receiptFileUrl: 'manual-payment',
+              status: 'verified',
+              verifiedByAdminId: ids.subAdminBlkA,
+            },
+          }),
+        ),
+      isPgPermissionError,
+      'narrowed receipt_submission_insert_policy must reject sub_admin with can_book/can_create_customer without can_verify_receipts',
+    );
+
+    // 7d. Negative: sub_admin missing block assignment (blkB officer on blkA booking) is blocked by service AND RLS
+    await assert.rejects(
+      () =>
+        receiptsService.recordManualPayment(
+          {
+            customerId: ids.cust1,
+            plotId: ids.plot114,
+            amount: 1000,
+            paymentDate: '2026-11-11',
+            paymentMethod: 'cash',
+          },
+          sessions.subAdminBlkB,
+          'idemp-neg-blk',
+        ),
+    );
+    await assert.rejects(
+      () =>
+        prismaService.withScopedSession(sessions.subAdminBlkB as any, async (tx) =>
+          tx.receiptSubmission.create({
+            data: {
+              id: `${prefix}rcpt-neg-blk`,
+              customerId: ids.cust1,
+              bookingId: ids.booking114,
+              depositoryBank: 'CASH',
+              transactionRef: 'NEG-BLK',
+              paymentDate: new Date('2026-11-11T00:00:00Z'),
+              amount: 1000,
+              paymentKind: 'regular',
+              receiptFileUrl: 'manual-payment',
+              status: 'verified',
+              verifiedByAdminId: ids.subAdminBlkB,
+            },
+          }),
+        ),
+      isPgPermissionError,
+      'unassigned sub_adminBlkB must be blocked by ReceiptSubmission INSERT RLS on blkA booking',
+    );
+
+    // 7e. Negative: mismatched bookingId / customerId is rejected by service AND RLS even for authorized blkA sub_admin
+    await assert.rejects(
+      () =>
+        receiptsService.recordManualPayment(
+          {
+            customerId: cust2Id,
+            plotId: ids.plot114,
+            amount: 1000,
+            paymentDate: '2026-11-11',
+            paymentMethod: 'cash',
+          },
+          sessions.subAdminBlkA,
+          'idemp-neg-mismatch',
+        ),
+    );
+    await assert.rejects(
+      () =>
+        prismaService.withScopedSession(sessions.subAdminBlkA as any, async (tx) =>
+          tx.receiptSubmission.create({
+            data: {
+              id: `${prefix}rcpt-neg-mismatch`,
+              customerId: cust2Id,
+              bookingId: ids.booking114,
+              depositoryBank: 'CASH',
+              transactionRef: 'NEG-MISMATCH',
+              paymentDate: new Date('2026-11-11T00:00:00Z'),
+              amount: 1000,
+              paymentKind: 'regular',
+              receiptFileUrl: 'manual-payment',
+              status: 'verified',
+              verifiedByAdminId: ids.subAdminBlkA,
+            },
+          }),
+        ),
+      isPgPermissionError,
+      'mismatched booking.customerId vs ReceiptSubmission.customerId must be rejected by RLS',
+    );
+
+    // 7f. Negative: member cannot directly INSERT a verified ReceiptSubmission
+    await assert.rejects(
+      () =>
+        prismaService.withScopedSession(sessions.cust1 as any, async (tx) =>
+          tx.receiptSubmission.create({
+            data: {
+              id: `${prefix}rcpt-neg-member-ver`,
+              customerId: ids.cust1,
+              bookingId: ids.booking114,
+              depositoryBank: 'HBL',
+              transactionRef: 'NEG-MEMBER',
+              paymentDate: new Date('2026-11-11T00:00:00Z'),
+              amount: 1000,
+              paymentKind: 'regular',
+              receiptFileUrl: 'member.png',
+              status: 'verified',
+            },
+          }),
+        ),
+      isPgPermissionError,
+      'member creating verified ReceiptSubmission must be blocked by RLS',
+    );
   });
 });
 
