@@ -12,15 +12,75 @@ export interface Allocation {
   paymentRecordId: string;
   amountApplied: number; // PKR rounded to 2 decimal places
   allocationType: 'full' | 'partial';
+  feeType?: string;
+  installmentNumber?: number | null;
+  identifier: string; // e.g. "Installment1", "Bi-annual1"
+  label: string; // e.g. "Installment #1", "Bi-Annual #1"
+}
+
+export interface CoveredObligation {
+  paymentRecordId: string;
+  feeType: string;
+  installmentNumber: number | null;
+  identifier: string; // e.g. "Installment1", "Bi-annual1"
+  label: string; // e.g. "Installment #1", "Bi-Annual #1"
+  amountApplied: number;
+  allocationType: 'full' | 'partial';
 }
 
 export interface BalloonResult {
   allocations: Allocation[];
   fullyCovered: number[];
-  partial: { installmentNumber: number; amountApplied: number } | null;
+  coveredObligations: CoveredObligation[];
+  coveredIdentifiers: string[];
+  onAccountOf: string;
+  partial: {
+    feeType?: string;
+    installmentNumber: number | null;
+    identifier?: string;
+    label?: string;
+    amountApplied: number;
+  } | null;
   before: PaymentRecordRow[];
   after: PaymentRecordRow[];
   error?: string;
+}
+
+export function getObligationIdentifier(row: { feeType?: string; installmentNumber?: number | null }): { identifier: string; label: string } {
+  const feeType = (row.feeType || '').toLowerCase();
+  const num = row.installmentNumber;
+
+  if (feeType === 'plot_biannual' || feeType.includes('biannual') || feeType.includes('bi_annual')) {
+    const n = num ?? 1;
+    return {
+      identifier: `Bi-annual${n}`,
+      label: `Bi-Annual #${n}`,
+    };
+  }
+  if (feeType === 'plot_downpayment' || feeType.includes('downpayment')) {
+    return {
+      identifier: 'Downpayment',
+      label: 'Down Payment',
+    };
+  }
+  if (feeType === 'plot_possession' || feeType.includes('possession')) {
+    return {
+      identifier: 'Possession',
+      label: 'Possession',
+    };
+  }
+  if (feeType === 'plot_one_time') {
+    return {
+      identifier: 'FullPayment',
+      label: 'Full Payment',
+    };
+  }
+  // Default: monthly installment
+  const n = num ?? 1;
+  return {
+    identifier: `Installment${n}`,
+    label: `Installment #${n}`,
+  };
 }
 
 function toPaisa(amountPkr: number): number {
@@ -46,7 +106,15 @@ export function allocateBalloon(amountPkr: number, rows: PaymentRecordRow[]): Ba
 
   const allocations: Allocation[] = [];
   const fullyCovered: number[] = [];
-  let partial: { installmentNumber: number; amountApplied: number } | null = null;
+  const coveredObligations: CoveredObligation[] = [];
+  const coveredIdentifiers: string[] = [];
+  let partial: {
+    feeType?: string;
+    installmentNumber: number | null;
+    identifier?: string;
+    label?: string;
+    amountApplied: number;
+  } | null = null;
   const after: PaymentRecordRow[] = JSON.parse(JSON.stringify(sortedRows)); // Deep copy to avoid mutating inputs
 
   let remainingPaisa = toPaisa(amountPkr);
@@ -72,6 +140,9 @@ export function allocateBalloon(amountPkr: number, rows: PaymentRecordRow[]): Ba
     return {
       allocations: [],
       fullyCovered: [],
+      coveredObligations: [],
+      coveredIdentifiers: [],
+      onAccountOf: '',
       partial: null,
       before: rows,
       after: rows,
@@ -85,6 +156,9 @@ export function allocateBalloon(amountPkr: number, rows: PaymentRecordRow[]): Ba
     return {
       allocations: [],
       fullyCovered: [],
+      coveredObligations: [],
+      coveredIdentifiers: [],
+      onAccountOf: '',
       partial: null,
       before: rows,
       after: rows,
@@ -105,41 +179,65 @@ export function allocateBalloon(amountPkr: number, rows: PaymentRecordRow[]): Ba
       const appliedPkr = fromPaisa(appliedPaisa);
       const newPaidPaisa = paidPaisa + appliedPaisa;
       row.paidAmount = fromPaisa(newPaidPaisa);
-      if (newPaidPaisa >= amountPaisa) {
+
+      const isFull = newPaidPaisa >= amountPaisa;
+      const allocType: 'full' | 'partial' = isFull ? 'full' : 'partial';
+      const { identifier, label } = getObligationIdentifier(row);
+
+      allocations.push({
+        paymentRecordId: row.id,
+        amountApplied: appliedPkr,
+        allocationType: allocType,
+        feeType: row.feeType,
+        installmentNumber: row.installmentNumber,
+        identifier,
+        label,
+      });
+
+      coveredObligations.push({
+        paymentRecordId: row.id,
+        feeType: row.feeType || 'plot_installment',
+        installmentNumber: row.installmentNumber,
+        identifier,
+        label,
+        amountApplied: appliedPkr,
+        allocationType: allocType,
+      });
+
+      coveredIdentifiers.push(identifier);
+
+      if (isFull) {
         row.status = 'paid';
-        allocations.push({
-          paymentRecordId: row.id,
-          amountApplied: appliedPkr,
-          allocationType: 'full',
-        });
-        if (row.installmentNumber != null) {
+        // Only monthly installments are added to fullyCovered numbers to prevent Bi-Annual #1 from contaminating installment numbers
+        if (row.feeType === 'plot_installment' && row.installmentNumber != null) {
           fullyCovered.push(row.installmentNumber);
         }
       } else {
         row.status = 'partially_paid';
-        allocations.push({
-          paymentRecordId: row.id,
+        partial = {
+          feeType: row.feeType,
+          installmentNumber: row.installmentNumber,
+          identifier,
+          label,
           amountApplied: appliedPkr,
-          allocationType: 'partial',
-        });
-        if (row.installmentNumber != null) {
-          partial = {
-            installmentNumber: row.installmentNumber,
-            amountApplied: appliedPkr,
-          };
-        }
+        };
       }
     }
-    
+
     // Convert Dates back since JSON.parse(JSON.stringify) turned them into strings
     if (typeof row.dueDate === 'string') {
       row.dueDate = new Date(row.dueDate);
     }
   }
 
+  const onAccountOf = coveredIdentifiers.join(', ');
+
   return {
     allocations,
     fullyCovered,
+    coveredObligations,
+    coveredIdentifiers,
+    onAccountOf,
     partial,
     before: sortedRows, // Return the sorted original as "before"
     after,

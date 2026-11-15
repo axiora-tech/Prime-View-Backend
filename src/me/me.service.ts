@@ -18,6 +18,12 @@ export class MeService {
           reservations: {
             where: { customerId },
           },
+          statusHistory: {
+            where: { toStatus: 'allotted' },
+            orderBy: { changedAt: 'desc' },
+            take: 1,
+            select: { changedAt: true },
+          },
           bookings: {
             where: { customerId },
             include: {
@@ -41,11 +47,15 @@ export class MeService {
           ['plot_installment', 'plot_one_time', 'plot_downpayment', 'plot_biannual', 'plot_possession'].includes(pay.feeType),
         ).length;
         const hasPaymentPlan = billsCount > 0;
+        const allotmentDate = p.status === 'allotted' && p.statusHistory?.[0]?.changedAt
+          ? p.statusHistory[0].changedAt
+          : null;
 
         return {
           ...p,
           hasPaymentPlan,
           billsCount,
+          allotmentDate,
           bookings: (p.bookings || []).map((booking: any) => ({
             ...booking,
             hasPaymentPlan,

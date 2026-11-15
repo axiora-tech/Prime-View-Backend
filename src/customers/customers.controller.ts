@@ -22,7 +22,7 @@ import { CreateMinimalBookingDto } from './dto/create-minimal-booking.dto';
 import { CompleteRegistrationDto } from './dto/complete-registration.dto';
 import { CreateCustomerWithBookingDto } from './dto/create-customer-with-booking.dto';
 import { AddBookingDto } from './dto/add-booking.dto';
-import { AssignStrikeDto, ToggleSuspensionDto } from './dto/customer-actions.dto';
+import { AssignStrikeDto, ToggleSuspensionDto, RevokeStrikeDto } from './dto/customer-actions.dto';
 import { UploadCustomerDocumentDto } from './dto/customer-document.dto';
 import { UpdateCustomerProfileDto } from './dto/update-customer-profile.dto';
 import { ChangeCustomerPasswordDto } from './dto/change-customer-password.dto';
@@ -132,6 +132,20 @@ export class CustomersController {
     @CurrentSession() session: any,
   ) {
     return this.customersService.assignStrike(id, dto, session);
+  }
+
+  /**
+   * 5b. POST /customers/:id/strikes/:strikeId/revoke
+   * Revoke an administrative strike from a customer.
+   */
+  @Post(':id/strikes/:strikeId/revoke')
+  async revokeStrike(
+    @Param('id') id: string,
+    @Param('strikeId') strikeId: string,
+    @Body() dto: RevokeStrikeDto,
+    @CurrentSession() session: any,
+  ) {
+    return this.customersService.revokeStrike(id, strikeId, dto, session);
   }
 
   /**

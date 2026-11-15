@@ -307,6 +307,18 @@ export class BookingRequestsService {
       status: result.restoredStatus,
     });
 
+    void this.realtime.broadcast('plots', 'PLOT_UNLOCKED', {
+      plotId: result.plot.id,
+      blockId: result.plot.blockId,
+      status: result.restoredStatus,
+    });
+
+    void this.realtime.broadcast('admin_notifications', 'BOOKING_REQUEST_CANCELLED', {
+      requestId,
+      plotId: result.plot.id,
+      plotNumber: result.plot.plotNumber,
+    });
+
     return {
       ok: true,
       message: 'Booking request cancelled successfully.',
@@ -404,6 +416,18 @@ export class BookingRequestsService {
       lockedByName: null,
       lockedAt: null,
       status: result.restoredStatus,
+    });
+
+    void this.realtime.broadcast('plots', 'PLOT_UNLOCKED', {
+      plotId: result.plot.id,
+      blockId: result.plot.blockId,
+      status: result.restoredStatus,
+    });
+
+    void this.realtime.broadcast('admin_notifications', 'BOOKING_REQUEST_REJECTED', {
+      requestId,
+      plotId: result.plot.id,
+      plotNumber: result.plot.plotNumber,
     });
 
     return {

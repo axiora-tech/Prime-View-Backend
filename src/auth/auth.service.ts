@@ -235,7 +235,46 @@ export class AuthService {
     }
 
     if (customer.accountStatus === 'suspended') {
-      throw new ForbiddenException('Your account is suspended. Please contact admin.');
+      let suspensionReason: string | undefined;
+      try {
+        const latestSuspension = await this.prisma.withScopedSession(
+          { role: 'system_auth', source: 'auth_internal' },
+          async (tx) =>
+            tx.auditEntry.findFirst({
+              where: {
+                entityType: 'customer',
+                entityId: customer.id,
+                action: 'CUSTOMER_SUSPENDED',
+              },
+              orderBy: { timestamp: 'desc' },
+            }),
+        );
+        if (latestSuspension) {
+          let rawReason = (latestSuspension.newValue as any)?.reason;
+          if (!rawReason && latestSuspension.details && latestSuspension.details.includes('Reason: ')) {
+            rawReason = latestSuspension.details.split('Reason: ')[1]?.trim();
+          }
+          if (
+            typeof rawReason === 'string' &&
+            rawReason.trim() &&
+            rawReason.trim().toLowerCase() !== 'none specified' &&
+            rawReason.trim().toLowerCase() !== 'none' &&
+            rawReason.trim().toLowerCase() !== 'null' &&
+            rawReason.trim().toLowerCase() !== 'undefined'
+          ) {
+            suspensionReason = rawReason.trim();
+          }
+        }
+      } catch {
+        // Fallback gracefully
+      }
+
+      throw new ForbiddenException({
+        statusCode: 403,
+        error: 'ACCOUNT_SUSPENDED',
+        message: 'Your account is suspended. Please contact admin.',
+        suspensionReason: suspensionReason || 'No reason provided by administration.',
+      });
     }
 
     const now = new Date();

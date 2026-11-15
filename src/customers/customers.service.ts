@@ -27,7 +27,7 @@ import { CompleteRegistrationDto } from './dto/complete-registration.dto';
 import { SetPaymentPlanDto } from './dto/set-payment-plan.dto';
 import { CreateCustomerWithBookingDto } from './dto/create-customer-with-booking.dto';
 import { AddBookingDto } from './dto/add-booking.dto';
-import { AssignStrikeDto, ToggleSuspensionDto } from './dto/customer-actions.dto';
+import { AssignStrikeDto, ToggleSuspensionDto, RevokeStrikeDto } from './dto/customer-actions.dto';
 import { UploadCustomerDocumentDto } from './dto/customer-document.dto';
 import { UpdateCustomerProfileDto } from './dto/update-customer-profile.dto';
 import { ChangeCustomerPasswordDto } from './dto/change-customer-password.dto';
@@ -410,69 +410,76 @@ export class CustomersService {
           where: whereClause,
           skip,
           take: pageSize,
-        select: {
-          id: true,
-          membershipNo: true,
-          fullName: true,
-          phone: true,
-          cnic: true,
-          email: true,
-          fatherOrHusbandName: true,
-          nokName: true,
-          nokCnic: true,
-          mailingAddress: true,
-          city: true,
-          createdDate: true,
-          accountStatus: true,
-          registrationStatus: true,
-          credentialsPending: true,
-          documents: {
-            where: { type: 'applicant_photo' },
-            select: { fileUrl: true },
-            orderBy: { uploadedAt: 'desc' },
-            take: 1,
-          },
-          strikes: {
-            select: {
-              id: true,
-              reason: true,
-              assignedAt: true,
-              assignedBy: true,
+          select: {
+            id: true,
+            membershipNo: true,
+            fullName: true,
+            phone: true,
+            cnic: true,
+            email: true,
+            fatherOrHusbandName: true,
+            nokName: true,
+            nokCnic: true,
+            mailingAddress: true,
+            city: true,
+            createdDate: true,
+            accountStatus: true,
+            registrationStatus: true,
+            credentialsPending: true,
+            strikeCount: true,
+            documents: {
+              where: { type: 'applicant_photo' },
+              select: { fileUrl: true },
+              orderBy: { uploadedAt: 'desc' },
+              take: 1,
             },
-            orderBy: { assignedAt: 'desc' },
-            take: 1,
-          },
-          _count: {
-            select: { strikes: true, bookings: true }
-          },
-          bookings: {
-            select: {
-              id: true,
-              paymentType: true,
-              bookingDate: true,
-              installmentPlan: true,
-              paperInstallmentRef: true,
-              plot: {
-                select: {
-                  id: true,
-                  blockId: true,
-                  plotNumber: true,
-                  size: true,
-                  price: true,
-                  category: true,
-                  block: {
-                    select: {
-                      name: true,
+            strikes: {
+              select: {
+                id: true,
+                reason: true,
+                assignedAt: true,
+                assignedBy: true,
+                receiptId: true,
+                status: true,
+                revokedAt: true,
+                revokedBy: true,
+                revokedById: true,
+                revokedByName: true,
+                revokedReason: true,
+              },
+              orderBy: { assignedAt: 'asc' },
+            },
+            _count: {
+              select: { strikes: true, bookings: true }
+            },
+            bookings: {
+              select: {
+                id: true,
+                paymentType: true,
+                bookingDate: true,
+                installmentPlan: true,
+                paperInstallmentRef: true,
+                plot: {
+                  select: {
+                    id: true,
+                    blockId: true,
+                    plotNumber: true,
+                    size: true,
+                    price: true,
+                    category: true,
+                    block: {
+                      select: {
+                        name: true,
+                      },
                     },
                   },
                 },
-              },
+              }
             }
-          }
-        },
-        orderBy: { createdDate: 'desc' },
-      }),
-    ]);
+          },
+          orderBy: { createdDate: 'desc' },
+        }),
+      ]);
 
       if (total === 0 || customers.length === 0) {
         return {
@@ -528,6 +535,67 @@ export class CustomersService {
         }
       }
 
+      // Batch fetch suspension audit history for all customers on this page
+      const customerIds = customers.map((c) => c.id);
+      const suspensionAudits = await this.prisma.withScopedSession(
+        { role: 'system_sweep', source: 'sweep' },
+        async (sweepTx) =>
+          sweepTx.auditEntry.findMany({
+            where: {
+              entityType: 'customer',
+              entityId: { in: customerIds },
+              action: { in: ['CUSTOMER_SUSPENDED', 'CUSTOMER_REINSTATED'] },
+            },
+            orderBy: { timestamp: 'desc' },
+            select: {
+              id: true,
+              entityId: true,
+              action: true,
+              newValue: true,
+              details: true,
+              actorName: true,
+              actorId: true,
+              timestamp: true,
+            },
+          }),
+      );
+
+      const suspensionMap = new Map<string, Array<{
+        id: string;
+        action: 'CUSTOMER_SUSPENDED' | 'CUSTOMER_REINSTATED';
+        status: 'suspended' | 'active';
+        reason: string;
+        assignedBy: string;
+        assignedAt: string;
+      }>>();
+
+      for (const audit of suspensionAudits) {
+        let rawReason = (audit?.newValue as any)?.reason;
+        if (!rawReason && audit?.details && audit.details.includes('Reason: ')) {
+          rawReason = audit.details.split('Reason: ')[1]?.trim();
+        }
+        const hasValidReason =
+          typeof rawReason === 'string' &&
+          rawReason.trim() &&
+          rawReason.trim().toLowerCase() !== 'none specified' &&
+          rawReason.trim().toLowerCase() !== 'none' &&
+          rawReason.trim().toLowerCase() !== 'null' &&
+          rawReason.trim().toLowerCase() !== 'undefined';
+
+        const record = {
+          id: audit.id,
+          action: audit.action as 'CUSTOMER_SUSPENDED' | 'CUSTOMER_REINSTATED',
+          status: (audit.action === 'CUSTOMER_SUSPENDED' ? 'suspended' : 'active') as 'suspended' | 'active',
+          reason: hasValidReason ? rawReason.trim() : 'No reason provided',
+          assignedBy: audit.actorName || audit.actorId || 'Super Administrator',
+          assignedAt: audit.timestamp.toISOString(),
+        };
+
+        const list = suspensionMap.get(audit.entityId) || [];
+        list.push(record);
+        suspensionMap.set(audit.entityId, list);
+      }
+
       const formattedCustomers = await Promise.all(
         customers.map(async (c) => {
           let plotCount = 0;
@@ -562,7 +630,7 @@ export class CustomersService {
                 category: b.plot.category || 'residential',
                 price: savedPrice,
                 paymentType: (b.paymentType as any) || 'installment',
-                bookingDate: b.bookingDate ? b.bookingDate.toISOString().split('T')[0] : '',
+                bookingDate: b.bookingDate ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Karachi' }).format(new Date(b.bookingDate)) : '',
                 hasPaymentPlan,
                 billsCount,
                 installmentPlan: savedPlan,
@@ -577,18 +645,29 @@ export class CustomersService {
             }
           });
 
-          const strikeHistory = (c.strikes || []).map((s) => ({
+          const strikeHistory = (c.strikes || []).map((s: any) => ({
             id: s.id,
             reason: s.reason,
+            status: s.status || 'active',
+            revokedAt: s.revokedAt ? s.revokedAt.toISOString() : null,
+            revokedBy: s.revokedByName || s.revokedBy || null,
+            revokedById: s.revokedById || null,
+            revokedByName: s.revokedByName || s.revokedBy || null,
+            revokedReason: s.revokedReason || null,
             date: s.assignedAt ? s.assignedAt.toISOString() : '',
             assignedAt: s.assignedAt ? s.assignedAt.toISOString() : '',
             assignedBy: s.assignedBy || 'Super Admin',
+            receiptId: s.receiptId || undefined,
           }));
 
           const resolvedApplicantPhotoUrl = await this.resolveCustomerPhotoUrl(
             c.documents?.[0]?.fileUrl,
             session,
           );
+
+          const customerSuspensionHistory = suspensionMap.get(c.id) || [];
+          const latestSuspension = customerSuspensionHistory.find((s) => s.action === 'CUSTOMER_SUSPENDED');
+          const suspensionReason = latestSuspension?.reason || (c.accountStatus === 'suspended' ? 'No reason provided' : null);
 
           return {
             id: c.id,
@@ -606,8 +685,10 @@ export class CustomersService {
             accountStatus: c.accountStatus,
             registrationStatus: c.registrationStatus,
             credentialsPending: c.credentialsPending,
-            strikeCount: c.strikes?.length || c._count.strikes,
+            strikeCount: c.strikeCount ?? c._count?.strikes ?? (c.strikes?.length || 0),
             strikeHistory,
+            suspensionReason,
+            suspensionHistory: customerSuspensionHistory,
             applicantPhotoUrl: resolvedApplicantPhotoUrl || undefined,
             plotCount,
             plots,
@@ -661,7 +742,9 @@ export class CustomersService {
           documents: {
             orderBy: { uploadedAt: 'desc' },
           },
-          strikes: true,
+          strikes: {
+            orderBy: { assignedAt: 'asc' },
+          },
         },
       });
     });
@@ -698,6 +781,121 @@ export class CustomersService {
 
     const applicantPhoto = customer.documents?.find((d: any) => d.type === 'applicant_photo');
     (customer as any).applicantPhotoUrl = applicantPhoto?.fileUrl || null;
+
+    let strikes = customer.strikes || [];
+    if (session.role === 'customer' && strikes.length === 0) {
+      // Under PostgreSQL RLS, customer_strike_select_policy restricts direct SELECT to super_admin and sub_admin.
+      // Safely query the authenticated customer's own strike records scoped strictly to their validated customerId.
+      strikes = await this.prisma.withScopedSession(
+        { role: 'super_admin' },
+        async (tx) =>
+          tx.customerStrike.findMany({
+            where: { customerId: customer.id },
+            orderBy: { assignedAt: 'asc' },
+          }),
+      );
+    }
+
+    (customer as any).strikes = strikes;
+    const activeStrikes = strikes.filter((s: any) => s.status !== 'revoked');
+    (customer as any).strikeCount = customer.strikeCount ?? activeStrikes.length ?? 0;
+    (customer as any).strikeHistory = strikes.map((s: any) => ({
+      id: s.id,
+      reason: s.reason,
+      status: s.status || 'active',
+      revokedAt: s.revokedAt ? s.revokedAt.toISOString() : null,
+      revokedBy: s.revokedByName || s.revokedBy || null,
+      revokedById: s.revokedById || null,
+      revokedByName: s.revokedByName || s.revokedBy || null,
+      revokedReason: s.revokedReason || null,
+      date: s.assignedAt ? s.assignedAt.toISOString() : '',
+      assignedAt: s.assignedAt ? s.assignedAt.toISOString() : '',
+      assignedBy: s.assignedBy || 'Super Administrator',
+      receiptId: s.receiptId || undefined,
+    }));
+
+    const isAdmin = session.role === 'super_admin' || Boolean(session.permissions?.can_view_customers);
+    if (isAdmin) {
+      const suspensionAudits = await this.prisma.withScopedSession(
+        { role: 'system_sweep', source: 'sweep' },
+        async (tx) =>
+          tx.auditEntry.findMany({
+            where: {
+              entityType: 'customer',
+              entityId: customer.id,
+              action: { in: ['CUSTOMER_SUSPENDED', 'CUSTOMER_REINSTATED'] },
+            },
+            orderBy: { timestamp: 'desc' },
+            select: {
+              id: true,
+              action: true,
+              newValue: true,
+              details: true,
+              actorName: true,
+              actorId: true,
+              timestamp: true,
+            },
+          }),
+      );
+
+      const suspensionHistory = suspensionAudits.map((audit) => {
+        let rawReason = (audit?.newValue as any)?.reason;
+        if (!rawReason && audit?.details && audit.details.includes('Reason: ')) {
+          rawReason = audit.details.split('Reason: ')[1]?.trim();
+        }
+        const hasValidReason =
+          typeof rawReason === 'string' &&
+          rawReason.trim() &&
+          rawReason.trim().toLowerCase() !== 'none specified' &&
+          rawReason.trim().toLowerCase() !== 'none' &&
+          rawReason.trim().toLowerCase() !== 'null' &&
+          rawReason.trim().toLowerCase() !== 'undefined';
+
+        return {
+          id: audit.id,
+          action: audit.action as 'CUSTOMER_SUSPENDED' | 'CUSTOMER_REINSTATED',
+          status: (audit.action === 'CUSTOMER_SUSPENDED' ? 'suspended' : 'active') as 'suspended' | 'active',
+          reason: hasValidReason ? rawReason.trim() : 'No reason provided',
+          assignedBy: audit.actorName || audit.actorId || 'Super Administrator',
+          assignedAt: audit.timestamp.toISOString(),
+        };
+      });
+
+      (customer as any).suspensionHistory = suspensionHistory;
+      const latestSuspension = suspensionHistory.find((s) => s.action === 'CUSTOMER_SUSPENDED');
+      (customer as any).suspensionReason = latestSuspension?.reason || (customer.accountStatus === 'suspended' ? 'No reason provided' : null);
+    } else {
+      // For member portal, if the account is suspended, expose the administrator suspension reason
+      delete (customer as any).suspensionHistory;
+      if (customer.accountStatus === 'suspended') {
+        const latestSuspension = await this.prisma.withScopedSession(
+          { role: 'system_sweep', source: 'sweep' },
+          async (tx) =>
+            tx.auditEntry.findFirst({
+              where: {
+                entityType: 'customer',
+                entityId: customer.id,
+                action: 'CUSTOMER_SUSPENDED',
+              },
+              orderBy: { timestamp: 'desc' },
+            }),
+        );
+        let rawReason = (latestSuspension?.newValue as any)?.reason;
+        if (!rawReason && latestSuspension?.details && latestSuspension.details.includes('Reason: ')) {
+          rawReason = latestSuspension.details.split('Reason: ')[1]?.trim();
+        }
+        const hasValidReason =
+          typeof rawReason === 'string' &&
+          rawReason.trim() &&
+          rawReason.trim().toLowerCase() !== 'none specified' &&
+          rawReason.trim().toLowerCase() !== 'none' &&
+          rawReason.trim().toLowerCase() !== 'null' &&
+          rawReason.trim().toLowerCase() !== 'undefined';
+        (customer as any).suspensionReason = hasValidReason ? rawReason.trim() : 'No reason provided by administration.';
+      } else {
+        delete (customer as any).suspensionReason;
+      }
+    }
 
     if (customer.bookings) {
       customer.bookings.forEach((b: any) => {
@@ -1825,7 +2023,7 @@ export class CustomersService {
           membershipNo: targetMembershipNo,
           fatherOrHusbandName: dto.fatherOrHusbandName.trim(),
           phone: dto.phone.trim(),
-          email: dto.email.trim(),
+          email: dto.email?.trim() || customer.email || null,
           mailingAddress: dto.mailingAddress.trim(),
           nokName: dto.nokName.trim(),
           nokCnic: dto.nokCnic.replace(/\D/g, ''),
@@ -2355,7 +2553,7 @@ export class CustomersService {
           fatherOrHusbandName: dto.fatherOrHusbandName.trim(),
           cnic: cleanCnic,
           phone: dto.phone.trim(),
-          email: dto.email.trim(),
+          email: dto.email?.trim() || null,
           mailingAddress: dto.mailingAddress.trim(),
           nokName: dto.nokName.trim(),
           nokCnic: dto.nokCnic ? dto.nokCnic.replace(/\D/g, '') : null,
@@ -2923,6 +3121,9 @@ export class CustomersService {
     }
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // Pessimistic customer-row lock to prevent concurrent race conditions
+      await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${customer.id} FOR UPDATE;`;
+
       const strikeId = `strike-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
       const strike = await tx.customerStrike.create({
         data: {
@@ -2931,12 +3132,17 @@ export class CustomersService {
           reason: reasonTrimmed,
           receiptId: dto.receiptId || null,
           assignedBy: session.fullName || session.username,
+          status: 'active',
         },
+      });
+
+      const activeStrikeCount = await tx.customerStrike.count({
+        where: { customerId: customer.id, status: 'active' },
       });
 
       const updatedCustomer = await tx.customer.update({
         where: { id: customer.id },
-        data: { strikeCount: { increment: 1 } },
+        data: { strikeCount: activeStrikeCount },
       });
 
       await tx.auditEntry.create({
@@ -2946,9 +3152,9 @@ export class CustomersService {
           actorRole: session.role,
           action: 'STRIKE_ASSIGNED',
           entityType: 'strike',
-          entityId: customer.id,
+          entityId: strike.id,
           details: `Assigned Strike #${updatedCustomer.strikeCount} to Member ${customer.fullName} (${customer.membershipNo || customer.id}). Reason: ${reasonTrimmed}`,
-          newValue: { strikeId, reason: reasonTrimmed, strikeCount: updatedCustomer.strikeCount },
+          newValue: { strikeId, reason: reasonTrimmed, strikeCount: updatedCustomer.strikeCount, customerId: customer.id },
         },
       });
 
@@ -2967,6 +3173,171 @@ export class CustomersService {
       strike: result.strike,
       strikeCount: result.customer.strikeCount,
       message: `Strike #${result.customer.strikeCount} assigned to ${customer.fullName} successfully.`,
+    };
+  }
+
+  /**
+   * 5b. POST /customers/:id/strikes/:strikeId/revoke
+   * Revoke an administrative strike from a customer.
+   */
+  async revokeStrike(id: string, strikeId: string, dto: RevokeStrikeDto, session: any) {
+    const isSuper = session.role === 'super_admin';
+    const canAct = Boolean(
+      session.permissions?.can_verify_receipts ||
+      session.permissions?.can_view_customers,
+    );
+
+    if (!isSuper && !canAct) {
+      throw new ForbiddenException({
+        reason: 'PERMISSION_DENIED',
+        error: 'FORBIDDEN',
+        message: 'You do not have permission to remove strikes from customer accounts.',
+      });
+    }
+
+    const reasonTrimmed = dto?.reason ? dto.reason.trim() : '';
+    if (!reasonTrimmed) {
+      throw new BadRequestException({
+        error: 'REASON_REQUIRED',
+        message: 'A mandatory removal reason must be provided to revoke a strike.',
+      });
+    }
+
+    const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // 1. Pessimistic customer-row lock to prevent concurrent race conditions
+      await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${id} FOR UPDATE;`;
+
+      const customer = await tx.customer.findUnique({
+        where: { id },
+        include: {
+          bookings: { select: { plot: { select: { blockId: true } } } },
+          reservations: { select: { plot: { select: { blockId: true } } } },
+        },
+      });
+
+      if (!customer) {
+        throw new NotFoundException({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer record not found.' });
+      }
+
+      if (!isSuper) {
+        const assigned = Array.isArray(session.assignedBlocks) ? session.assignedBlocks : [];
+        const hasBookingInAssignedBlock = (customer.bookings || []).some(
+          (b: any) => b.plot?.blockId && assigned.includes(b.plot.blockId),
+        );
+        const hasReservationInAssignedBlock = (customer.reservations || []).some(
+          (r: any) => r.plot?.blockId && assigned.includes(r.plot.blockId),
+        );
+        if (!hasBookingInAssignedBlock && !hasReservationInAssignedBlock) {
+          throw new ForbiddenException({
+            error: 'OUT_OF_SCOPE',
+            message: 'Customer does not belong to your assigned blocks.',
+          });
+        }
+      }
+
+      // 2. Fetch the target strike
+      const strike = await tx.customerStrike.findUnique({
+        where: { id: strikeId },
+      });
+
+      if (!strike) {
+        throw new NotFoundException({ error: 'STRIKE_NOT_FOUND', message: 'Strike record not found.' });
+      }
+
+      if (strike.customerId !== id) {
+        throw new BadRequestException({
+          error: 'STRIKE_MISMATCH',
+          message: 'The specified strike does not belong to this customer.',
+        });
+      }
+
+      if (strike.status === 'revoked') {
+        throw new BadRequestException({
+          error: 'STRIKE_ALREADY_REVOKED',
+          message: 'This strike has already been revoked and is inactive.',
+        });
+      }
+
+      const revokedAt = new Date();
+      const adminId = session.adminId || session.username;
+      const adminName = session.fullName || session.username;
+
+      // 3. Mark the strike as revoked (preserves original issuance fields)
+      const updatedStrike = await tx.customerStrike.update({
+        where: { id: strikeId },
+        data: {
+          status: 'revoked',
+          revokedAt,
+          revokedBy: adminName,
+          revokedById: adminId,
+          revokedByName: adminName,
+          revokedReason: reasonTrimmed,
+        },
+      });
+
+      // 4. Recalculate true active count within the locked transaction
+      const activeStrikeCount = await tx.customerStrike.count({
+        where: { customerId: id, status: 'active' },
+      });
+
+      // 5. Update customer active strike count (accountStatus is untouched)
+      const updatedCustomer = await tx.customer.update({
+        where: { id },
+        data: { strikeCount: activeStrikeCount },
+      });
+
+      // 6. Record immutable AuditEntry
+      await tx.auditEntry.create({
+        data: {
+          actorId: adminId,
+          actorName: adminName,
+          actorRole: session.role,
+          action: 'STRIKE_REVOKED',
+          entityType: 'strike',
+          entityId: strike.id,
+          details: `Revoked Strike for Member ${customer.fullName} (${customer.membershipNo || customer.id}). Reason: ${reasonTrimmed}`,
+          oldValue: {
+            strikeId: strike.id,
+            customerId: customer.id,
+            reason: strike.reason,
+            assignedBy: strike.assignedBy,
+            assignedAt: strike.assignedAt ? strike.assignedAt.toISOString() : null,
+            receiptId: strike.receiptId,
+            status: 'active',
+          },
+          newValue: {
+            strikeId: strike.id,
+            customerId: customer.id,
+            status: 'revoked',
+            revokedById: adminId,
+            revokedByName: adminName,
+            revokedAt: revokedAt.toISOString(),
+            revokedReason: reasonTrimmed,
+            newActiveStrikeCount: activeStrikeCount,
+          },
+        },
+      });
+
+      return {
+        strike: updatedStrike,
+        customer: updatedCustomer,
+        activeStrikeCount,
+      };
+    });
+
+    await this.realtime.broadcast('customers', 'STRIKE_REVOKED', {
+      customerId: id,
+      strikeId,
+      strikeCount: result.activeStrikeCount,
+      strike: result.strike,
+    });
+    await this.realtime.broadcast('customers', 'CUSTOMER_UPDATED', { customerId: id });
+
+    return {
+      ok: true,
+      strike: result.strike,
+      strikeCount: result.activeStrikeCount,
+      message: `Strike revoked successfully for member. Active strike count is now ${result.activeStrikeCount}.`,
     };
   }
 

@@ -42,8 +42,8 @@ export class CreateCustomerWithBookingDto {
   phone: string;
 
   @IsString()
-  @IsNotEmpty()
-  email: string;
+  @IsOptional()
+  email?: string;
 
   @IsString()
   @IsNotEmpty()

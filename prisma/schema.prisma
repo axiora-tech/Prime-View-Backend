@@ -250,15 +250,22 @@ model Customer {
 }
 
 model CustomerStrike {
-  id         String   @id @default(uuid())
-  customerId String
-  customer   Customer @relation(fields: [customerId], references: [id])
-  reason     String
-  receiptId  String?
-  assignedBy String
-  assignedAt DateTime @default(now())
+  id            String    @id @default(uuid())
+  customerId    String
+  customer      Customer  @relation(fields: [customerId], references: [id])
+  reason        String
+  receiptId     String?
+  assignedBy    String
+  assignedAt    DateTime  @default(now())
+  status        String    @default("active")
+  revokedAt     DateTime?
+  revokedBy     String?
+  revokedById   String?
+  revokedByName String?
+  revokedReason String?
 
   @@index([customerId, assignedAt(sort: Desc)])
+  @@index([customerId, status])
 }
 
 // ── 4. Reservations & Bookings ──

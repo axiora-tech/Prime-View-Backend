@@ -125,6 +125,7 @@ const lightweightReceiptSelect = {
   paymentDate: true,
   amount: true,
   paymentKind: true,
+  previewData: true,
   status: true,
   verifiedByAdminId: true,
   verifiedAt: true,
@@ -575,6 +576,7 @@ export class ReceiptsService {
             })
             .map((p: any) => ({
               id: p.id,
+              feeType: p.feeType,
               installmentNumber: p.installmentNumber,
               dueDate: p.dueDate ? new Date(p.dueDate) : null,
               amount: Number(p.amount),
@@ -650,7 +652,7 @@ export class ReceiptsService {
         biannualNumber = bIdx >= 0 ? bIdx + 1 : (targetPaymentRecord.installmentNumber || 1);
       }
 
-      const itemLabel = dto.paymentType === 'installment'
+      let itemLabel = dto.paymentType === 'installment'
         ? (targetPaymentRecord?.feeType === 'plot_downpayment'
             ? 'Down payment'
             : targetPaymentRecord?.feeType === 'plot_possession'
@@ -659,6 +661,10 @@ export class ReceiptsService {
             ? `Bi-Annual #${biannualNumber}`
             : `Monthly installment #${targetPaymentRecord?.installmentNumber || dto.installmentNumber || 1}`)
         : 'Full Payment';
+
+      if (paymentKind === 'balloon' && previewData?.onAccountOf) {
+        itemLabel = `Balloon Payment: ${previewData.onAccountOf}`;
+      }
 
       // 6. Audit entry inside same transaction
       await tx.auditEntry.create({
@@ -782,6 +788,7 @@ export class ReceiptsService {
         paymentDate: Date | string | null;
         amount: any;
         paymentKind: any;
+        previewData?: any;
         status: any;
         verifiedByAdminId: string | null;
         verifiedAt: Date | string | null;
@@ -823,6 +830,7 @@ export class ReceiptsService {
             r."paymentDate",
             r.amount,
             r."paymentKind",
+            r."previewData",
             r.status,
             r."verifiedByAdminId",
             r."verifiedAt",
@@ -945,6 +953,15 @@ export class ReceiptsService {
           feeType: r.paymentRecordFeeType || '',
           paymentType: r.bookingPaymentType,
           installmentNumber: r.paymentRecordInstallmentNumber,
+          previewData: r.previewData ?? null,
+          onAccountOf: (() => {
+            const prev = typeof r.previewData === 'object' && r.previewData !== null ? (r.previewData as any) : null;
+            if (prev?.onAccountOf) return prev.onAccountOf;
+            if (prev?.coveredIdentifiers && Array.isArray(prev.coveredIdentifiers)) {
+              return prev.coveredIdentifiers.join(', ');
+            }
+            return null;
+          })(),
           slip: r.slipNumber ? {
             slipNumber: r.slipNumber,
             securityHash: r.securityHash,
@@ -1033,6 +1050,12 @@ export class ReceiptsService {
                 paymentRecordId: true,
                 amountApplied: true,
                 allocationType: true,
+                paymentRecord: {
+                  select: {
+                    feeType: true,
+                    installmentNumber: true,
+                  },
+                },
               },
             })
           : Promise.resolve([]),
@@ -1051,12 +1074,35 @@ export class ReceiptsService {
       const bookingMap = new Map(bookings.map((b) => [b.id, b]));
       const paymentRecordMap = new Map(paymentRecords.map((p) => [p.id, p]));
       const allocMap = new Map<string, any[]>();
-      allocations.forEach((a) => {
+      allocations.forEach((a: any) => {
         const list = allocMap.get(a.receiptId) || [];
+        const feeType = a.paymentRecord?.feeType || '';
+        const num = a.paymentRecord?.installmentNumber;
+        const identifier =
+          feeType === 'plot_biannual' || feeType.includes('biannual')
+            ? `Bi-annual${num || 1}`
+            : feeType === 'plot_downpayment'
+            ? 'Downpayment'
+            : feeType === 'plot_possession'
+            ? 'Possession'
+            : `Installment${num || 1}`;
+        const label =
+          feeType === 'plot_biannual' || feeType.includes('biannual')
+            ? `Bi-Annual #${num || 1}`
+            : feeType === 'plot_downpayment'
+            ? 'Down Payment'
+            : feeType === 'plot_possession'
+            ? 'Possession'
+            : `Installment #${num || 1}`;
+
         list.push({
           paymentRecordId: a.paymentRecordId,
           amountApplied: Number(a.amountApplied),
           allocationType: a.allocationType,
+          feeType,
+          installmentNumber: num ?? null,
+          identifier,
+          label,
         });
         allocMap.set(a.receiptId, list);
       });
@@ -1074,6 +1120,16 @@ export class ReceiptsService {
             : r.verifiedByAdminId
             ? (adminMap.get(r.verifiedByAdminId)?.fullName || adminMap.get(r.verifiedByAdminId)?.username || null)
             : null;
+
+        const receiptAllocs = allocMap.get(r.id) || [];
+        const prevObj = typeof r.previewData === 'object' && r.previewData !== null ? (r.previewData as any) : null;
+        const onAccountOf =
+          prevObj?.onAccountOf ||
+          (prevObj?.coveredIdentifiers && Array.isArray(prevObj.coveredIdentifiers)
+            ? prevObj.coveredIdentifiers.join(', ')
+            : receiptAllocs.length > 0
+            ? receiptAllocs.map((al: any) => al.identifier).join(', ')
+            : null);
 
         return {
           ...r,
@@ -1096,7 +1152,8 @@ export class ReceiptsService {
           installmentNumber: paymentRecord?.installmentNumber,
           verificationToken: r.verificationToken ?? null,
           qrTarget: r.qrTarget ?? null,
-          allocations: allocMap.get(r.id) || [],
+          allocations: receiptAllocs,
+          onAccountOf,
           slip: r.slipNumber ? {
             slipNumber: r.slipNumber,
             securityHash: r.securityHash,
@@ -1245,6 +1302,7 @@ export class ReceiptsService {
       })
       .map((p) => ({
         id: p.id,
+        feeType: p.feeType,
         installmentNumber: p.installmentNumber,
         dueDate: p.dueDate ? new Date(p.dueDate) : null,
         amount: Number(p.amount),
@@ -1257,22 +1315,20 @@ export class ReceiptsService {
       throw new BadRequestException({ error: 'BALLOON_ENGINE_ERROR', message: res.error });
     }
 
-    const baseAllocations = Array.isArray(res.allocations) ? res.allocations : [];
-    const enrichedAllocations = baseAllocations.map((a) => {
-      const match = pendingInst.find((p) => p.id === a.paymentRecordId);
-      return {
-        ...a,
-        installmentNumber: match?.installmentNumber ?? null,
-      };
-    });
-
     return {
       ok: true,
-      allocations: enrichedAllocations,
+      allocations: res.allocations,
+      fullyCovered: res.fullyCovered,
+      coveredObligations: res.coveredObligations,
+      coveredIdentifiers: res.coveredIdentifiers,
+      onAccountOf: res.onAccountOf,
+      partial: res.partial,
       preview: {
         ...res,
-        allocations: enrichedAllocations,
-        remainingUnallocated: (res as any).remainingUnallocated ?? 0,
+        allocations: res.allocations,
+        onAccountOf: res.onAccountOf,
+        coveredIdentifiers: res.coveredIdentifiers,
+        remainingUnallocated: 0,
       },
     };
   }
@@ -2778,7 +2834,9 @@ export class ReceiptsService {
 
       // 2. Conditionally Assign Strike
       if (dto.assignStrike) {
-        newStrikeCount += 1;
+        // Pessimistic customer-row lock to prevent concurrent race conditions
+        await tx.$queryRaw`SELECT id FROM "Customer" WHERE id = ${receipt.customerId} FOR UPDATE;`;
+
         const strikeId = `strike-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 
         await tx.customerStrike.create({
@@ -2789,12 +2847,18 @@ export class ReceiptsService {
             assignedBy: session.fullName || session.username,
             assignedAt: now,
             receiptId: receipt.id,
+            status: 'active',
           },
         });
 
+        const activeCount = await tx.customerStrike.count({
+          where: { customerId: receipt.customerId, status: 'active' },
+        });
+        newStrikeCount = activeCount;
+
         await tx.customer.update({
           where: { id: receipt.customerId },
-          data: { strikeCount: { increment: 1 } },
+          data: { strikeCount: activeCount },
         });
 
         await tx.auditEntry.create({
@@ -2804,8 +2868,9 @@ export class ReceiptsService {
             actorRole: session.role,
             action: 'STRIKE_ASSIGNED',
             entityType: 'strike',
-            entityId: receipt.customerId,
+            entityId: strikeId,
             details: `Assigned strike #${newStrikeCount} to Member ${receipt.customer?.fullName || receipt.customerId} upon receipt rejection. Reason: ${strikeReasonStr}`,
+            newValue: { strikeId, reason: strikeReasonStr, strikeCount: newStrikeCount, customerId: receipt.customerId },
           },
         });
 
@@ -3328,6 +3393,13 @@ export class ReceiptsService {
       }
     }
 
+    if (booking.paymentType !== 'installment') {
+      throw new BadRequestException({
+        error: 'INSTALLMENT_NOT_ALLOWED',
+        message: 'This plot was purchased on full payment and is not eligible for installment payments.',
+      });
+    }
+
     // 4. Collect unpaid installments and calculate amount bounds
     const installmentFeeTypes = ['plot_downpayment', 'plot_installment', 'plot_biannual', 'plot_possession'];
     const dueStatuses = ['pending', 'overdue', 'partially_paid'];
@@ -3421,7 +3493,11 @@ export class ReceiptsService {
             status: 'pending',
             paymentKind,
             receiptFileUrl: dto.receiptFileUrl || '',
-            previewData: { allocations: engineResult.allocations as any },
+            previewData: {
+              allocations: engineResult.allocations as any,
+              onAccountOf: engineResult.onAccountOf,
+              coveredIdentifiers: engineResult.coveredIdentifiers,
+            },
           },
         });
       }

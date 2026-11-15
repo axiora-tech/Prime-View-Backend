@@ -85,7 +85,7 @@ export class SalesService {
 
         // ── Build WHERE conditions ──
         const conditions: Prisma.Sql[] = [];
-        conditions.push(Prisma.sql`b."status" = 'active'`);
+        conditions.push(Prisma.sql`b."status" IN ('active', 'completed', 'confirmed')`);
         conditions.push(Prisma.sql`p."status" IN ('booked', 'allotted')`);
 
         // Sub-admin block scoping
@@ -371,8 +371,8 @@ export class SalesService {
             id: r.id,
             auditId: r.id,
             timestamp: bookingDate.toISOString(),
-            dateStr: bookingDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
-            timeStr: bookingDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }),
+            dateStr: bookingDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'Asia/Karachi' }),
+            timeStr: bookingDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Karachi' }),
             plotId: r.plotId,
             plotNumber: r.plotNumber,
             blockId: r.blockId,

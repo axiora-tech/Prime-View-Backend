@@ -19,8 +19,8 @@ export class CompleteRegistrationDto {
   phone: string;
 
   @IsString()
-  @IsNotEmpty()
-  email: string;
+  @IsOptional()
+  email?: string;
 
   @IsString()
   @IsNotEmpty()

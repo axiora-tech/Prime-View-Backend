@@ -233,6 +233,13 @@ export class ReservationsService {
     await this.realtime.broadcast(`block:${reservation.plot.blockId}`, 'RESERVATION_UPDATED', {
       reservationId: id,
       status: 'cancelled',
+      plotId: reservation.plotId,
+    });
+
+    await this.realtime.broadcast('admin_notifications', 'RESERVATION_CANCELLED', {
+      reservationId: id,
+      plotId: reservation.plotId,
+      status: 'cancelled',
     });
 
     if (result.updatedPlot) {

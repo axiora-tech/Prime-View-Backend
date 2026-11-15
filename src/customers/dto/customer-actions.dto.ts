@@ -19,3 +19,9 @@ export class ToggleSuspensionDto {
   @IsOptional()
   reason?: string;
 }
+
+export class RevokeStrikeDto {
+  @IsString()
+  @IsNotEmpty()
+  reason: string;
+}
