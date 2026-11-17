@@ -21,6 +21,8 @@ import {
   ReservationStatus,
   GeneratedDocType,
   DocumentType,
+  ReceiptStatus,
+  PaymentKind,
 } from '@prisma/client';
 import { CreateMinimalBookingDto } from './dto/create-minimal-booking.dto';
 import { CompleteRegistrationDto } from './dto/complete-registration.dto';
@@ -34,6 +36,8 @@ import { ChangeCustomerPasswordDto } from './dto/change-customer-password.dto';
 import { updatePlotStatus, maybeAllotIfFullyPaid } from '../plots/update-plot-status';
 import { generateSchedule } from '../common/schedule-calculator';
 import { assertAuthorizedForCustomPercentages, STANDARD_INSTALLMENT_PLAN } from '../common/installment-validation';
+import { buildReceiptCanonicalString, computeReceiptHmac } from '../receipts/receipts.service';
+import { generateSlipNumber } from '../receipts/receipt-number.generator';
 
 @Injectable()
 export class CustomersService {
@@ -341,6 +345,150 @@ export class CustomersService {
       schedule: res.rows,
       planYears,
     };
+  }
+
+  /**
+   * Helper: Generate an official Down Payment Receipt atomically bound to the downpayment PaymentRecord.
+   * Reuses the existing secure receipt numbering, canonical hashing, HMAC, QR verification, and allocation schema.
+   */
+  private async createDownPaymentReceipt(
+    tx: Prisma.TransactionClient,
+    params: {
+      bookingId: string;
+      customerId: string;
+      customer: { id: string; fullName: string; membershipNo?: string | null; cnic?: string | null };
+      plot: { id: string; plotNumber: string; blockId: string; size?: string; category?: string };
+      downPaymentRecord: { id: string; amount: any; paidAmount: any };
+      paymentReference?: string | null;
+      paperInstallmentRef?: string | null;
+      session: any;
+      now: Date;
+    },
+  ) {
+    const downPaymentAmount = Number(params.downPaymentRecord.paidAmount || params.downPaymentRecord.amount || 0);
+    // Do not fabricate a receipt for a zero or unpaid down payment
+    if (downPaymentAmount <= 0) {
+      return null;
+    }
+
+    // Prevent duplicate receipt creation on retries or repeated submissions
+    const existingReceipt = await tx.receiptSubmission.findFirst({
+      where: {
+        paymentRecordId: params.downPaymentRecord.id,
+        status: { notIn: [ReceiptStatus.cancelled, ReceiptStatus.rejected] },
+      },
+    });
+    if (existingReceipt) {
+      return existingReceipt;
+    }
+
+    // Generate collision-resistant official slip number
+    let slipNumber = generateSlipNumber(params.now.getFullYear());
+    let collision = await tx.receiptSubmission.findUnique({ where: { slipNumber } });
+    let attempts = 0;
+    while (collision && attempts < 5) {
+      slipNumber = generateSlipNumber(params.now.getFullYear());
+      collision = await tx.receiptSubmission.findUnique({ where: { slipNumber } });
+      attempts++;
+    }
+
+    const verificationToken = crypto.randomBytes(16).toString('hex');
+    const securityHash = crypto
+      .createHash('sha256')
+      .update(`${slipNumber}:${params.customer.id}:${downPaymentAmount}`)
+      .digest('hex')
+      .substring(0, 16);
+
+    const appUrl = (process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || 'https://primeview.pk').replace(/\/$/, '');
+    const qrTarget = `${appUrl}/verify/${slipNumber}`;
+
+    const issuedByAdminId = params.session.adminId || params.session.username || 'admin';
+    const issuedByName = params.session.fullName || params.session.username || 'Operations Officer';
+
+    const cleanCnic = (params.customer.cnic || '').replace(/\D/g, '');
+    const cnicLast4 = cleanCnic.length >= 4 ? cleanCnic.slice(-4) : cleanCnic;
+
+    const receiptId = `rcpt-dp-${params.bookingId}`;
+
+    const canonicalString = buildReceiptCanonicalString({
+      receiptId,
+      slipNumber,
+      memberId: params.customer.id,
+      memberName: params.customer.fullName.trim(),
+      membershipNumber: params.customer.membershipNo?.trim() || '<NULL>',
+      amount: downPaymentAmount,
+      paymentDate: params.now,
+      plotId: params.plot.id,
+      plotNumber: params.plot.plotNumber,
+      paymentRecordId: params.downPaymentRecord.id,
+      issuedByAdminId,
+      issuedByName,
+      issuedAt: params.now,
+    });
+
+    const hmacSecret = process.env.RECEIPT_HMAC_SECRET_V1?.trim() || 'primeview_default_secret_hmac_v1';
+    const integrityHash = computeReceiptHmac(canonicalString, hmacSecret);
+
+    const createdReceipt = await tx.receiptSubmission.create({
+      data: {
+        id: receiptId,
+        customerId: params.customer.id,
+        bookingId: params.bookingId,
+        paymentRecordId: params.downPaymentRecord.id,
+        depositoryBank: params.paymentReference ? params.paymentReference.trim() : 'Prime View Official Accounts',
+        transactionRef: params.paperInstallmentRef?.trim() || `DP-${params.bookingId.slice(-6).toUpperCase()}`,
+        paymentDate: params.now,
+        amount: downPaymentAmount,
+        paymentKind: PaymentKind.regular,
+        previewData: {
+          paymentType: 'installment',
+          feeType: 'plot_downpayment',
+          onAccountOf: 'Down Payment',
+          paymentCategory: 'Down Payment',
+          paymentMode: params.paymentReference || 'Direct Down Payment',
+          transactionReference: params.paperInstallmentRef || null,
+          depositDate: params.now.toISOString().split('T')[0],
+          receiptDate: params.now.toISOString().split('T')[0],
+          plotNumber: params.plot.plotNumber,
+          blockName: params.plot.blockId,
+          plotSize: params.plot.size,
+          plotCategory: params.plot.category || 'Residential',
+        },
+        receiptFileUrl: `/documents/payment-receipt-${params.bookingId}.pdf`,
+        status: ReceiptStatus.verified,
+        verifiedByAdminId: issuedByAdminId,
+        verifiedAt: params.now,
+        slipNumber,
+        slipNumberFormatVersion: 1,
+        securityHash,
+        verificationToken,
+        qrTarget,
+        integrityHash,
+        hashKeyVersion: 1,
+        memberNameSnapshot: params.customer.fullName.trim(),
+        membershipNumberSnapshot: params.customer.membershipNo?.trim() || null,
+        cnicLast4Snapshot: cnicLast4,
+        plotNumberSnapshot: params.plot.plotNumber,
+        blockNameSnapshot: params.plot.blockId,
+        amountSnapshot: downPaymentAmount,
+        paymentDateSnapshot: params.now,
+        paymentRecordIdSnapshot: params.downPaymentRecord.id,
+        issuedByNameSnapshot: issuedByName,
+        issuedAtSnapshot: params.now,
+      },
+    });
+
+    await tx.paymentAllocation.create({
+      data: {
+        id: `alloc-dp-${params.bookingId}`,
+        receiptId: createdReceipt.id,
+        paymentRecordId: params.downPaymentRecord.id,
+        amountApplied: downPaymentAmount,
+        allocationType: 'full',
+      },
+    });
+
+    return createdReceipt;
   }
 
   async findAll(session: any, query: { page: number, pageSize: number, search?: string, status?: string }) {
@@ -734,6 +882,11 @@ export class CustomersService {
                   amount: true,
                   paidAmount: true,
                   status: true,
+                  allocations: {
+                    include: {
+                      receipt: true,
+                    },
+                  },
                 },
               },
               societyDocuments: true,
@@ -2316,7 +2469,24 @@ export class CustomersService {
         },
       });
 
-      return { customer: effectiveCustomer, booking: updatedBooking, paymentRecords, documents: [agreementDoc, scheduleDoc] };
+      // Generate official down payment receipt if downpayment was scheduled & paid
+      let downPaymentReceipt: any = null;
+      const downPaymentRecord = paymentRecords.find((b: any) => b.feeType === FeeType.plot_downpayment);
+      if (downPaymentRecord && Number(downPaymentRecord.paidAmount) > 0) {
+        downPaymentReceipt = await this.createDownPaymentReceipt(tx, {
+          bookingId: booking.id,
+          customerId: effectiveCustomer.id,
+          customer: effectiveCustomer,
+          plot,
+          downPaymentRecord,
+          paymentReference: dto.paperInstallmentRef || 'Direct Down Payment',
+          paperInstallmentRef: dto.paperInstallmentRef,
+          session,
+          now,
+        });
+      }
+
+      return { customer: effectiveCustomer, booking: updatedBooking, paymentRecords, documents: [agreementDoc, scheduleDoc], downPaymentReceipt };
     });
 
     await this.realtime.broadcast('customers', 'CUSTOMER_UPDATED', {
@@ -2333,6 +2503,7 @@ export class CustomersService {
       customer: result.customer,
       booking: result.booking,
       plot: { ...plot, price: effectivePrice },
+      receipt: result.downPaymentReceipt,
       credentials: {
         username: targetMembershipNo,
         password: initialPassword,
@@ -2629,6 +2800,23 @@ export class CustomersService {
         paymentRecords.push(...billsToCreate);
       }
 
+      // Generate official down payment receipt if downpayment was scheduled & paid
+      let downPaymentReceipt: any = null;
+      const downPaymentRecord = paymentRecords.find((b) => b.feeType === FeeType.plot_downpayment);
+      if (downPaymentRecord && Number(downPaymentRecord.paidAmount) > 0) {
+        downPaymentReceipt = await this.createDownPaymentReceipt(tx, {
+          bookingId,
+          customerId: customer.id,
+          customer,
+          plot,
+          downPaymentRecord,
+          paymentReference: dto.paperInstallmentRef || 'Direct Down Payment',
+          paperInstallmentRef: dto.paperInstallmentRef,
+          session,
+          now,
+        });
+      }
+
       await maybeAllotIfFullyPaid(tx, bookingId, session.adminId || session.username || 'system');
 
       // 7. Society Documents
@@ -2732,6 +2920,7 @@ export class CustomersService {
         plot: updatedPlot,
         documents: [confDoc, agrDoc, rcptDoc, schDoc],
         payments: paymentRecords,
+        downPaymentReceipt,
       };
     });
 
@@ -2753,6 +2942,8 @@ export class CustomersService {
       ok: true,
       customer: result.customer,
       booking: result.booking,
+      plot: result.plot,
+      receipt: result.downPaymentReceipt,
       credentials: {
         username: targetMembershipNo,
         password: initialPassword,
@@ -2964,6 +3155,23 @@ export class CustomersService {
         paymentRecords.push(...billsToCreate);
       }
 
+      // Generate official down payment receipt if downpayment was scheduled & paid
+      let downPaymentReceipt: any = null;
+      const downPaymentRecord = paymentRecords.find((b) => b.feeType === FeeType.plot_downpayment);
+      if (downPaymentRecord && Number(downPaymentRecord.paidAmount) > 0) {
+        downPaymentReceipt = await this.createDownPaymentReceipt(tx, {
+          bookingId,
+          customerId: customer.id,
+          customer,
+          plot,
+          downPaymentRecord,
+          paymentReference: dto.paperInstallmentRef || 'Direct Down Payment',
+          paperInstallmentRef: dto.paperInstallmentRef,
+          session,
+          now,
+        });
+      }
+
       await maybeAllotIfFullyPaid(tx, bookingId, session.adminId || session.username || 'system');
 
       // 6. Society Documents
@@ -3034,7 +3242,7 @@ export class CustomersService {
         },
       });
 
-      return { booking, plot: updatedPlot, documents: docsToCreate, payments: paymentRecords };
+      return { booking, plot: updatedPlot, documents: docsToCreate, payments: paymentRecords, downPaymentReceipt };
     });
 
     await this.realtime.broadcast(`block:${plot.blockId}`, 'PLOT_BOOKED', {
@@ -3054,6 +3262,8 @@ export class CustomersService {
     return {
       ok: true,
       booking: result.booking,
+      plot: result.plot,
+      receipt: result.downPaymentReceipt,
     };
   }
 
@@ -4011,6 +4221,11 @@ export class CustomersService {
                   amount: true,
                   paidAmount: true,
                   status: true,
+                  allocations: {
+                    include: {
+                      receipt: true,
+                    },
+                  },
                 },
               },
             },
@@ -4178,6 +4393,11 @@ export class CustomersService {
                   amount: true,
                   paidAmount: true,
                   status: true,
+                  allocations: {
+                    include: {
+                      receipt: true,
+                    },
+                  },
                 },
               },
             },
