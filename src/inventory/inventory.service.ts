@@ -10,6 +10,7 @@ export interface InventoryBlockStats {
   reserved: number;
   available: number;
   disputedTotal: number;
+  adjustmentTotal?: number;
 }
 
 export interface InventoryTotals {
@@ -18,6 +19,7 @@ export interface InventoryTotals {
   booked: number;
   allotted: number;
   disputedTotal: number;
+  adjustmentTotal?: number;
   total: number;
 }
 
@@ -28,6 +30,7 @@ export interface MonthlyHistoryPoint {
   available: number;
   reserved: number;
   booked: number;
+  allotted?: number;
 }
 
 @Injectable()
@@ -52,7 +55,7 @@ export class InventoryService {
           return {
             ok: true,
             stats: [],
-            totals: { available: 0, reserved: 0, booked: 0, allotted: 0, disputedTotal: 0, total: 0 },
+            totals: { available: 0, reserved: 0, booked: 0, allotted: 0, disputedTotal: 0, adjustmentTotal: 0, total: 0 },
             total: 0,
             page: 1,
             pageSize: 10,
@@ -73,7 +76,7 @@ export class InventoryService {
         return {
           ok: true,
           stats: [],
-          totals: { available: 0, reserved: 0, booked: 0, allotted: 0, disputedTotal: 0, total: 0 },
+          totals: { available: 0, reserved: 0, booked: 0, allotted: 0, disputedTotal: 0, adjustmentTotal: 0, total: 0 },
           total: 0,
           page: 1,
           pageSize: 10,
@@ -82,7 +85,7 @@ export class InventoryService {
 
       // Read current status counts directly from the Plot table at the moment of request
       const livePlotGrouped = await tx.plot.groupBy({
-        by: ['blockId', 'status'],
+        by: ['blockId', 'status', 'isAdjustment'],
         where: {
           blockId: { in: allBlockIds },
           category: { not: 'amenity' },
@@ -97,6 +100,7 @@ export class InventoryService {
         booked: 0,
         allotted: 0,
         disputedTotal: 0,
+        adjustmentTotal: 0,
         total: 0,
       };
 
@@ -110,6 +114,7 @@ export class InventoryService {
           booked: 0,
           allotted: 0,
           disputedTotal: 0,
+          adjustmentTotal: 0,
         });
       }
 
@@ -117,25 +122,33 @@ export class InventoryService {
         const count = row._count.id;
         const bStat = statsMap.get(row.blockId);
 
-        if (row.status === 'available') {
-          totals.available += count;
-          if (bStat) bStat.available += count;
-        } else if (row.status === 'reserved') {
-          totals.reserved += count;
-          if (bStat) bStat.reserved += count;
-        } else if (row.status === 'booked') {
-          totals.booked += count;
-          if (bStat) bStat.booked += count;
-        } else if (row.status === 'allotted') {
-          totals.allotted += count;
-          if (bStat) bStat.allotted += count;
-        } else if (row.status === 'disputed') {
-          totals.disputedTotal += count;
-          if (bStat) bStat.disputedTotal += count;
+        if (row.isAdjustment) {
+          // Adjusted plots are frozen under town-planning re-survey and cannot be booked or reserved.
+          // They are counted strictly under adjustmentTotal so they are never double-counted.
+          totals.adjustmentTotal += count;
+          if (bStat) bStat.adjustmentTotal += count;
+        } else {
+          // Only non-adjusted plots are categorized by their underlying lifecycle status
+          if (row.status === 'available') {
+            totals.available += count;
+            if (bStat) bStat.available += count;
+          } else if (row.status === 'reserved') {
+            totals.reserved += count;
+            if (bStat) bStat.reserved += count;
+          } else if (row.status === 'booked') {
+            totals.booked += count;
+            if (bStat) bStat.booked += count;
+          } else if (row.status === 'allotted') {
+            totals.allotted += count;
+            if (bStat) bStat.allotted += count;
+          } else if (row.status === 'disputed') {
+            totals.disputedTotal += count;
+            if (bStat) bStat.disputedTotal += count;
+          }
         }
       }
 
-      totals.total = totals.available + totals.reserved + totals.booked + totals.allotted;
+      totals.total = totals.available + totals.reserved + totals.booked + totals.allotted + totals.disputedTotal + totals.adjustmentTotal;
 
       const page = Math.max(1, parseInt(query?.page || '1', 10));
       const pageSize = query?.pageSize ? parseInt(query.pageSize, 10) : 10;
@@ -355,6 +368,7 @@ export class InventoryService {
           month: string;
           reserved: number;
           booked: number;
+          allotted: number;
           available: number;
         }>>`
           WITH m_list AS (
@@ -364,19 +378,21 @@ export class InventoryService {
             m.month,
             COALESCE(act.reserved, 0)::int AS reserved,
             COALESCE(act.booked, 0)::int AS booked,
+            COALESCE(act.allotted, 0)::int AS allotted,
             COALESCE(avail.available, 0)::int AS available
           FROM m_list m
           LEFT JOIN LATERAL (
             SELECT
               COUNT(DISTINCT CASE WHEN psh."toStatus" = 'reserved' THEN psh."plotId" END) AS reserved,
-              COUNT(DISTINCT CASE WHEN psh."toStatus" = 'booked' THEN psh."plotId" END) AS booked
+              COUNT(DISTINCT CASE WHEN psh."toStatus" = 'booked' THEN psh."plotId" END) AS booked,
+              COUNT(DISTINCT CASE WHEN psh."toStatus" = 'allotted' THEN psh."plotId" END) AS allotted
             FROM "PlotStatusHistory" psh
             JOIN "Plot" p ON p."id" = psh."plotId"
             WHERE p."blockId" IN (${Prisma.join(allBlockIds)})
               AND p."category" != 'amenity'
               AND psh."changedAt" >= m.m_start
               AND psh."changedAt" <= m.m_end
-              AND psh."toStatus" IN ('reserved', 'booked')
+              AND psh."toStatus" IN ('reserved', 'booked', 'allotted')
           ) act ON TRUE
           LEFT JOIN LATERAL (
             SELECT COUNT(*)::int AS available
@@ -407,6 +423,7 @@ export class InventoryService {
             available: Number(row?.available || 0),
             reserved: Number(row?.reserved || 0),
             booked: Number(row?.booked || 0),
+            allotted: Number(row?.allotted || 0),
           };
         });
       }

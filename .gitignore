@@ -34,3 +34,6 @@ docs/
 
 # scripts
 scripts/
+
+# database dumps
+*.sql

@@ -12,11 +12,14 @@ import { updatePlotStatus, maybeAllotIfFullyPaid } from './update-plot-status';
 import { ReservePlotDto } from './dto/reserve-plot.dto';
 import { BookPlotDto } from './dto/book-plot.dto';
 import { TogglePlotAdjustmentDto } from './dto/toggle-adjustment.dto';
+import { ApplyPlotDisputeDto } from './dto/apply-plot-dispute.dto';
+import { ResolvePlotDisputeDto } from './dto/resolve-plot-dispute.dto';
 import { UpdatePlotPriceDto } from './dto/update-plot-price.dto';
 import { AcquireLockDto } from './dto/acquire-lock.dto';
 import { GeneratedDocType, PaymentType, FeeType, PaymentStatus, ReservationStatus, PlotStatus, Prisma } from '@prisma/client';
 
 import { attachDisplayStatus } from './display-status';
+import { MemoryCacheService } from '../common/cache/memory-cache.service';
 import { generateSchedule } from '../common/schedule-calculator';
 import { assertAuthorizedForCustomPercentages, STANDARD_INSTALLMENT_PLAN } from '../common/installment-validation';
 
@@ -27,7 +30,8 @@ export class PlotsService {
   constructor(
     private prisma: PrismaService,
     private realtime: RealtimeService,
-  ) {}
+    private cache: MemoryCacheService,
+  ) { }
 
   async findAll(blockId: string, session: any, search?: string) {
     const trimmedSearch = typeof search === 'string' ? search.trim() : '';
@@ -68,6 +72,25 @@ export class PlotsService {
         },
       });
 
+      const disputedPlotIds = plots.filter((p) => p.status === PlotStatus.disputed).map((p) => p.id);
+      let disputeReasonMap = new Map<string, string>();
+      if (disputedPlotIds.length > 0) {
+        const histories = await tx.plotStatusHistory.findMany({
+          where: {
+            plotId: { in: disputedPlotIds },
+            toStatus: PlotStatus.disputed,
+            source: 'dispute',
+          },
+          orderBy: { changedAt: 'desc' },
+          select: { plotId: true, reason: true },
+        });
+        histories.forEach((h) => {
+          if (!disputeReasonMap.has(h.plotId)) {
+            disputeReasonMap.set(h.plotId, h.reason || 'Plot is under genuine dispute');
+          }
+        });
+      }
+
       const lockedByIds = [...new Set(plots.map((p) => p.lockedBy).filter(Boolean))] as string[];
       let adminMap = new Map<string, { fullName: string; username: string }>();
       if (lockedByIds.length > 0) {
@@ -79,7 +102,8 @@ export class PlotsService {
       }
 
       return plots.map((p) => {
-        const withStatus = attachDisplayStatus(p);
+        const disputeReason = disputeReasonMap.get(p.id);
+        const withStatus = attachDisplayStatus(disputeReason ? { ...p, disputeReason } : p);
         let lockedByName: string | null = null;
         if (p.lockedBy) {
           const admin = adminMap.get(p.lockedBy);
@@ -90,6 +114,9 @@ export class PlotsService {
           ...withStatus,
           status: isBookingPending ? 'pending' : withStatus.displayStatus,
           displayStatus: isBookingPending ? 'pending' : withStatus.displayStatus,
+          isDisputed: withStatus.displayStatus === 'disputed',
+          isCustomerSuspended: withStatus.isCustomerSuspended,
+          customerSuspensionReason: withStatus.customerSuspensionReason,
           lockedByName,
         };
       });
@@ -123,10 +150,16 @@ export class PlotsService {
           lockedAt: true,
           lockReason: true,
           isAdjustment: true,
+          currentOwner: {
+            select: {
+              accountStatus: true,
+            },
+          },
         },
       });
 
       return plots.map((p) => {
+        const withStatus = attachDisplayStatus(p);
         const isLongLock = p.lockReason === 'booking_request_pending';
         const isLockActive = Boolean(p.lockedBy && (isLongLock || (p.lockedAt && p.lockedAt >= expiryThreshold)));
         const lockedBy = isLockActive ? p.lockedBy : null;
@@ -136,8 +169,12 @@ export class PlotsService {
 
         return {
           id: p.id,
-          status: isLongLock ? 'pending' : p.status,
-          displayStatus: isLongLock ? 'pending' : p.status,
+          status: isLongLock ? 'pending' : withStatus.displayStatus,
+          displayStatus: isLongLock ? 'pending' : withStatus.displayStatus,
+          displayStatusReason: withStatus.displayStatusReason,
+          isDisputed: withStatus.displayStatus === 'disputed',
+          isCustomerSuspended: withStatus.isCustomerSuspended,
+          customerSuspensionReason: withStatus.customerSuspensionReason,
           isAdjustment: p.isAdjustment,
           lockedBy,
           lockedByName,
@@ -232,8 +269,27 @@ export class PlotsService {
         lockedByName = admin ? (admin.fullName || admin.username) : null;
       }
 
+      let disputeDetails: { reason: string; changedBy: string; changedAt: Date } | null = null;
+      if (plot.status === PlotStatus.disputed) {
+        const hist = await tx.plotStatusHistory.findFirst({
+          where: { plotId: plot.id, toStatus: PlotStatus.disputed, source: 'dispute' },
+          orderBy: { changedAt: 'desc' },
+          select: { reason: true, changedBy: true, changedAt: true },
+        });
+        if (hist) {
+          disputeDetails = {
+            reason: hist.reason || 'Plot is under genuine dispute',
+            changedBy: hist.changedBy,
+            changedAt: hist.changedAt,
+          };
+        }
+      }
+
+      const withStatus = attachDisplayStatus(disputeDetails?.reason ? { ...plot, disputeReason: disputeDetails.reason } : plot);
+
       return {
-        ...attachDisplayStatus(plot),
+        ...withStatus,
+        disputeDetails,
         lockedByName,
       };
     });
@@ -1168,59 +1224,81 @@ export class PlotsService {
       });
     }
 
-    const plot = await this.prisma.withScopedSession(session, async (tx) => {
-      return tx.plot.findUnique({ where: { id: plotId } });
-    });
+    const now = new Date();
 
-    if (!plot) {
-      throw new NotFoundException({
-        error: 'PLOT_NOT_FOUND',
-        message: 'Plot not found in Master Plan.',
-      });
-    }
-
-    if (plot.lockReason === 'booking_request_pending') {
-      throw new ConflictException({
-        error: 'BOOKING_REQUEST_PENDING',
-        message: 'Cannot adjust plot with pending booking request.',
-      });
-    }
-
-    if (dto.isAdjustment) {
-      if (plot.category !== 'residential' && plot.category !== 'commercial') {
-        throw new BadRequestException({
-          error: 'INVALID_ADJUSTMENT_CATEGORY',
-          message: 'Only residential and commercial plots can be put into adjustment.',
+    const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // 1. Pessimistic row lock to prevent race conditions with dispute, booking, or reservation
+      const plotRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          status: PlotStatus;
+          blockId: string;
+          plotNumber: string;
+          isAdjustment: boolean;
+          category: string;
+          lockReason: string | null;
+          lockedBy: string | null;
+          lockedByName: string | null;
+        }>
+      >`
+        SELECT id, status, "blockId", "plotNumber", "isAdjustment", category, "lockReason", "lockedBy", "lockedByName"
+        FROM "Plot"
+        WHERE id = ${plotId}
+        FOR UPDATE
+      `;
+      const plot = plotRows[0];
+      if (!plot) {
+        throw new NotFoundException({
+          error: 'PLOT_NOT_FOUND',
+          message: 'Plot not found in Master Plan.',
         });
       }
 
-      if (plot.status === PlotStatus.reserved || plot.lockReason === 'reserve') {
-        throw new BadRequestException({
-          error: 'PLOT_RESERVED',
-          message: 'Cannot place plot into adjustment while it is reserved.',
+      if (plot.lockReason === 'booking_request_pending') {
+        throw new ConflictException({
+          error: 'BOOKING_REQUEST_PENDING',
+          message: 'Cannot adjust plot with pending booking request.',
         });
       }
 
-      const activeRes = await this.prisma.withScopedSession(session, async (tx) => {
-        return tx.reservation.findFirst({
+      if (dto.isAdjustment) {
+        if (plot.status === PlotStatus.disputed) {
+          throw new BadRequestException({
+            error: 'PLOT_DISPUTED',
+            message: `Plot ${plot.plotNumber} is currently marked as disputed and cannot be placed under adjustment.`,
+          });
+        }
+
+        if (plot.category !== 'residential' && plot.category !== 'commercial') {
+          throw new BadRequestException({
+            error: 'INVALID_ADJUSTMENT_CATEGORY',
+            message: 'Only residential and commercial plots can be put into adjustment.',
+          });
+        }
+
+        if (plot.status === PlotStatus.reserved || plot.lockReason === 'reserve') {
+          throw new BadRequestException({
+            error: 'PLOT_RESERVED',
+            message: 'Cannot place plot into adjustment while it is reserved.',
+          });
+        }
+
+        const activeRes = await tx.reservation.findFirst({
           where: {
             plotId: plot.id,
             status: ReservationStatus.active,
-            validUntil: { gt: new Date() },
+            validUntil: { gt: now },
           },
         });
-      });
 
-      if (activeRes) {
-        throw new BadRequestException({
-          error: 'PLOT_RESERVED',
-          message: 'Cannot place plot into adjustment while it is reserved.',
-        });
+        if (activeRes) {
+          throw new BadRequestException({
+            error: 'PLOT_RESERVED',
+            message: 'Cannot place plot into adjustment while it is reserved.',
+          });
+        }
       }
-    }
 
-    const now = new Date();
-    const result = await this.prisma.withScopedSession(session, async (tx) => {
       const updatedPlot = await tx.plot.update({
         where: { id: plot.id },
         data: {
@@ -1249,26 +1327,339 @@ export class PlotsService {
         },
       });
 
-      return updatedPlot;
+      return { updatedPlot, plot };
     });
 
-    void this.realtime.broadcast(`block:${plot.blockId}`, 'PLOT_ADJUSTMENT_TOGGLED', {
-      plotId: plot.id,
-      blockId: plot.blockId,
+    void this.realtime.broadcast(`block:${result.plot.blockId}`, 'PLOT_ADJUSTMENT_TOGGLED', {
+      plotId: result.plot.id,
+      blockId: result.plot.blockId,
       lockReason: dto.isAdjustment ? 'adjust' : null,
       lockedBy: null,
       lockedByName: null,
       lockedAt: null,
-      status: result.status,
+      status: result.updatedPlot.status,
     });
+
+    await this.cache.invalidatePrefix('blocks:');
 
     return {
       ok: true,
-      plot: result,
+      plot: result.updatedPlot,
       message: dto.isAdjustment
-        ? `Plot ${plot.plotNumber} flagged for Master Plan Adjustment.`
-        : `Plot ${plot.plotNumber} adjustment hold released.`,
+        ? `Plot ${result.plot.plotNumber} flagged for Master Plan Adjustment.`
+        : `Plot ${result.plot.plotNumber} adjustment hold released.`,
     };
+  }
+
+  /**
+   * POST /plots/:id/dispute
+   * Super Admin marks plot as genuinely disputed.
+   * Atomically preserves previous lifecycle status in PlotStatusHistory, locks out booking/reservation,
+   * writes AuditEntry, invalidates block cache, and broadcasts realtime event.
+   */
+  async applyDispute(plotId: string, dto: ApplyPlotDisputeDto, session: any) {
+    if (session.role !== 'super_admin') {
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Only Super Admin can apply a plot dispute',
+      });
+    }
+
+    const trimmedReason = dto.reason?.trim();
+    if (!trimmedReason) {
+      throw new BadRequestException({
+        error: 'INVALID_INPUT',
+        message: 'A meaningful dispute reason is required',
+      });
+    }
+
+    return this.prisma.withScopedSession(session, async (tx) => {
+      // 1. Pessimistic lock row to avoid race conditions with booking, reservation, or adjustment
+      const plotRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          status: PlotStatus;
+          blockId: string;
+          plotNumber: string;
+          isAdjustment: boolean;
+          category: string;
+          lockReason: string | null;
+          lockedBy: string | null;
+          lockedByName: string | null;
+        }>
+      >`
+        SELECT id, status, "blockId", "plotNumber", "isAdjustment", category, "lockReason", "lockedBy", "lockedByName"
+        FROM "Plot"
+        WHERE id = ${plotId}
+        FOR UPDATE
+      `;
+      const plot = plotRows[0];
+      if (!plot) {
+        throw new NotFoundException({
+          error: 'PLOT_NOT_FOUND',
+          message: 'Plot not found',
+        });
+      }
+
+      if (plot.status === PlotStatus.disputed) {
+        throw new ConflictException({
+          error: 'ALREADY_DISPUTED',
+          message: `Plot ${plot.plotNumber} is already marked as disputed`,
+        });
+      }
+
+      if (plot.isAdjustment) {
+        throw new BadRequestException({
+          error: 'PLOT_UNDER_ADJUSTMENT',
+          message: `Plot ${plot.plotNumber} is under Town Planning adjustment and cannot be disputed`,
+        });
+      }
+
+      // 2. Concurrency-safe status update via updatePlotStatus
+      const previousStatus = plot.status;
+      const changedBy = session.adminId || session.username || 'super_admin';
+
+      await updatePlotStatus(tx, {
+        plotId: plot.id,
+        fromStatus: previousStatus,
+        toStatus: PlotStatus.disputed,
+        changedBy,
+        reason: trimmedReason,
+        source: 'dispute',
+        plotData: {
+          lockedBy: null,
+          lockedByName: null,
+          lockedAt: null,
+          lockReason: null,
+        },
+      });
+
+      // 3. Write immutable AuditEntry
+      await tx.auditEntry.create({
+        data: {
+          actorId: session.adminId || session.id || 'super_admin',
+          actorName: session.fullName || session.username || 'Super Admin',
+          actorRole: session.role || 'super_admin',
+          action: 'PLOT_DISPUTE_APPLIED',
+          entityType: 'plot',
+          entityId: plot.id,
+          details: `Genuine dispute applied to plot ${plot.plotNumber} (${plot.blockId}) from status ${previousStatus}. Reason: ${trimmedReason}`,
+          oldValue: {
+            status: previousStatus,
+            lockedBy: plot.lockedBy,
+            lockedByName: (plot as any).lockedByName || null,
+            lockReason: plot.lockReason,
+          },
+          newValue: {
+            status: PlotStatus.disputed,
+            disputeReason: trimmedReason,
+            lockedBy: null,
+            lockReason: null,
+          },
+        },
+      });
+
+      // 4. Invalidate blocks cache
+      await this.cache.invalidatePrefix('blocks:');
+
+      // 5. Broadcast realtime event
+      void this.realtime.broadcast(`block:${plot.blockId}`, 'PLOT_DISPUTED', {
+        plotId: plot.id,
+        blockId: plot.blockId,
+        plotNumber: plot.plotNumber,
+        status: 'disputed',
+        disputeReason: trimmedReason,
+        changedBy,
+      });
+
+      return {
+        ok: true,
+        plotId: plot.id,
+        plotNumber: plot.plotNumber,
+        status: PlotStatus.disputed,
+        previousStatus,
+        reason: trimmedReason,
+        message: `Plot ${plot.plotNumber} marked as disputed successfully.`,
+      };
+    });
+  }
+
+  /**
+   * POST /plots/:id/resolve-dispute
+   * Super Admin resolves genuine plot dispute.
+   * Restores exact preserved previous status from PlotStatusHistory,
+   * validates reservation freshness, writes AuditEntry, invalidates blocks cache,
+   * and broadcasts realtime event.
+   */
+  async resolveDispute(plotId: string, dto: ResolvePlotDisputeDto, session: any) {
+    if (session.role !== 'super_admin') {
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Only Super Admin can resolve a plot dispute',
+      });
+    }
+
+    const trimmedNote = dto.note?.trim();
+    if (!trimmedNote) {
+      throw new BadRequestException({
+        error: 'INVALID_INPUT',
+        message: 'A meaningful resolution note is required',
+      });
+    }
+
+    return this.prisma.withScopedSession(session, async (tx) => {
+      // 1. Lock row
+      const plotRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          status: PlotStatus;
+          blockId: string;
+          plotNumber: string;
+        }>
+      >`
+        SELECT id, status, "blockId", "plotNumber"
+        FROM "Plot"
+        WHERE id = ${plotId}
+        FOR UPDATE
+      `;
+      const plot = plotRows[0];
+      if (!plot) {
+        throw new NotFoundException({
+          error: 'PLOT_NOT_FOUND',
+          message: 'Plot not found',
+        });
+      }
+
+      if (plot.status !== PlotStatus.disputed) {
+        throw new BadRequestException({
+          error: 'PLOT_NOT_DISPUTED',
+          message: `Plot ${plot.plotNumber} is not currently marked as disputed (current status: ${plot.status})`,
+        });
+      }
+
+      // 2. Find latest dispute history to retrieve fromStatus
+      const latestDisputeHistory = await tx.plotStatusHistory.findFirst({
+        where: {
+          plotId: plot.id,
+          toStatus: PlotStatus.disputed,
+          source: 'dispute',
+        },
+        orderBy: { changedAt: 'desc' },
+      });
+
+      let restoredStatus: PlotStatus = PlotStatus.available;
+      if (latestDisputeHistory?.fromStatus) {
+        restoredStatus = latestDisputeHistory.fromStatus;
+      }
+
+      // 2. Check for active pending booking request
+      const pendingRequest = await tx.bookingRequest.findFirst({
+        where: { plotId: plot.id, status: 'pending' },
+        include: { requestedByAdmin: true },
+      });
+
+      let plotLockData: {
+        lockedBy: string | null;
+        lockedByName: string | null;
+        lockedAt: Date | null;
+        lockReason: string | null;
+      } = {
+        lockedBy: null,
+        lockedByName: null,
+        lockedAt: null,
+        lockReason: null,
+      };
+
+      if (pendingRequest) {
+        // Crucially: never make a plot Available while a pending booking request still exists.
+        // Preserve its request and lock workflow so Super Admin can review/approve/reject it.
+        restoredStatus = pendingRequest.previousPlotStatus || PlotStatus.available;
+        plotLockData = {
+          lockedBy: pendingRequest.requestedByAdminId,
+          lockedByName:
+            pendingRequest.requestedByAdmin?.fullName ||
+            pendingRequest.requestedByAdmin?.username ||
+            'Officer',
+          lockedAt: pendingRequest.createdAt,
+          lockReason: 'booking_request_pending',
+        };
+      } else {
+        // If previously reserved, verify if reservation is still active, non-expired, and non-conflicting
+        if (restoredStatus === PlotStatus.reserved) {
+          const now = new Date();
+          const activeReservations = await tx.reservation.findMany({
+            where: {
+              plotId: plot.id,
+              status: ReservationStatus.active,
+              validUntil: { gt: now },
+            },
+          });
+          if (activeReservations.length !== 1) {
+            // If 0 active reservations (expired), or >1 (reservation conflict),
+            // safely restore to available instead of restoring an invalid or conflicting reserved state
+            restoredStatus = PlotStatus.available;
+          }
+        }
+      }
+
+      const changedBy = session.adminId || session.username || 'super_admin';
+
+      // 3. Atomically update plot status and restore pending request lock if present (or clear stale locks)
+      await updatePlotStatus(tx, {
+        plotId: plot.id,
+        fromStatus: PlotStatus.disputed,
+        toStatus: restoredStatus,
+        changedBy,
+        reason: trimmedNote,
+        source: 'dispute_resolved',
+        plotData: plotLockData,
+      });
+
+      // 4. Write immutable AuditEntry
+      await tx.auditEntry.create({
+        data: {
+          actorId: session.adminId || session.id || 'super_admin',
+          actorName: session.fullName || session.username || 'Super Admin',
+          actorRole: session.role || 'super_admin',
+          action: 'PLOT_DISPUTE_RESOLVED',
+          entityType: 'plot',
+          entityId: plot.id,
+          details: `Dispute resolved for plot ${plot.plotNumber} (${plot.blockId}). Restored to ${restoredStatus}${plotLockData.lockReason ? ` with lock [${plotLockData.lockReason}]` : ''}. Resolution note: ${trimmedNote}`,
+          oldValue: { status: PlotStatus.disputed },
+          newValue: {
+            status: restoredStatus,
+            resolutionNote: trimmedNote,
+            lockedBy: plotLockData.lockedBy,
+            lockReason: plotLockData.lockReason,
+          },
+        },
+      });
+
+      // 5. Invalidate blocks cache
+      await this.cache.invalidatePrefix('blocks:');
+
+      // 6. Broadcast realtime event
+      void this.realtime.broadcast(`block:${plot.blockId}`, 'PLOT_DISPUTE_RESOLVED', {
+        plotId: plot.id,
+        blockId: plot.blockId,
+        plotNumber: plot.plotNumber,
+        status: restoredStatus,
+        resolutionNote: trimmedNote,
+        changedBy,
+        lockReason: plotLockData.lockReason,
+        lockedBy: plotLockData.lockedBy,
+        lockedByName: plotLockData.lockedByName,
+      });
+
+      return {
+        ok: true,
+        plotId: plot.id,
+        plotNumber: plot.plotNumber,
+        status: restoredStatus,
+        note: trimmedNote,
+        message: `Plot ${plot.plotNumber} dispute resolved successfully. Restored to ${restoredStatus}.`,
+      };
+    });
   }
 
   /**
@@ -1393,22 +1784,22 @@ export class PlotsService {
 
           const updatedPlan = isV2
             ? {
-                ...plan,
-                totalPayment: newPrice,
-                downpayment,
-                rowCount: scheduleRes.rowCount,
-                monthlyInstallmentCount: scheduleRes.monthlyInstallmentCount,
-                biannualInstallmentCount: scheduleRes.biannualInstallmentCount,
-                numberOfInstallments: scheduleRes.numberOfInstallments,
-              }
+              ...plan,
+              totalPayment: newPrice,
+              downpayment,
+              rowCount: scheduleRes.rowCount,
+              monthlyInstallmentCount: scheduleRes.monthlyInstallmentCount,
+              biannualInstallmentCount: scheduleRes.biannualInstallmentCount,
+              numberOfInstallments: scheduleRes.numberOfInstallments,
+            }
             : {
-                ...plan,
-                totalPayment: newPrice,
-                downpayment,
-                monthlyInstallmentCount: scheduleRes.monthlyInstallmentCount,
-                biannualInstallmentCount: scheduleRes.biannualInstallmentCount,
-                numberOfInstallments: scheduleRes.numberOfInstallments,
-              };
+              ...plan,
+              totalPayment: newPrice,
+              downpayment,
+              monthlyInstallmentCount: scheduleRes.monthlyInstallmentCount,
+              biannualInstallmentCount: scheduleRes.biannualInstallmentCount,
+              numberOfInstallments: scheduleRes.numberOfInstallments,
+            };
 
           await tx.booking.update({
             where: { id: booking.id },

@@ -59,9 +59,11 @@ export class BookingRequestsService {
     }
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
-      const plot = await tx.plot.findUnique({
-        where: { id: dto.plotId },
-      });
+      // 1. Pessimistic row lock to prevent race conditions with dispute, direct booking, or reservation
+      const plotRows = await tx.$queryRaw<any[]>`
+        SELECT * FROM "Plot" WHERE id = ${dto.plotId} FOR UPDATE
+      `;
+      const plot = plotRows[0];
 
       if (!plot) {
         throw new NotFoundException({ error: 'PLOT_NOT_FOUND', message: 'Plot not found.' });
@@ -475,12 +477,27 @@ export class BookingRequestsService {
         });
       }
 
-      const plot = await tx.plot.findUnique({
-        where: { id: request.plotId },
-      });
+      const plotRows = await tx.$queryRaw<any[]>`
+        SELECT * FROM "Plot" WHERE id = ${request.plotId} FOR UPDATE
+      `;
+      const plot = plotRows[0];
 
       if (!plot) {
         throw new NotFoundException({ error: 'PLOT_NOT_FOUND', message: 'Plot not found.' });
+      }
+
+      if (plot.status === PlotStatus.disputed) {
+        throw new ConflictException({
+          error: 'PLOT_DISPUTED',
+          message: 'Plot is currently marked as disputed and cannot be approved for booking.',
+        });
+      }
+
+      if (plot.isAdjustment) {
+        throw new ConflictException({
+          error: 'PLOT_UNDER_ADJUSTMENT',
+          message: 'Plot is currently under Town Planning adjustment and cannot be approved.',
+        });
       }
 
       const now = new Date();

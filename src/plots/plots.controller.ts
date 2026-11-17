@@ -19,6 +19,8 @@ import { CurrentSession } from '../common/decorators/current-session.decorator';
 import { ReservePlotDto } from './dto/reserve-plot.dto';
 import { BookPlotDto } from './dto/book-plot.dto';
 import { TogglePlotAdjustmentDto } from './dto/toggle-adjustment.dto';
+import { ApplyPlotDisputeDto } from './dto/apply-plot-dispute.dto';
+import { ResolvePlotDisputeDto } from './dto/resolve-plot-dispute.dto';
 import { UpdatePlotPriceDto } from './dto/update-plot-price.dto';
 
 import { AcquireLockDto } from './dto/acquire-lock.dto';
@@ -126,6 +128,38 @@ export class PlotsController {
     @CurrentSession() session: any,
   ) {
     return this.plotsService.toggleAdjustment(id, dto, session);
+  }
+
+  @Post(':id/dispute')
+  @HttpCode(HttpStatus.OK)
+  async applyDispute(
+    @Param('id') id: string,
+    @Body() dto: ApplyPlotDisputeDto,
+    @CurrentSession() session: any,
+  ) {
+    if (session.role !== 'super_admin') {
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Only Super Admin can apply a plot dispute',
+      });
+    }
+    return this.plotsService.applyDispute(id, dto, session);
+  }
+
+  @Post(':id/resolve-dispute')
+  @HttpCode(HttpStatus.OK)
+  async resolveDispute(
+    @Param('id') id: string,
+    @Body() dto: ResolvePlotDisputeDto,
+    @CurrentSession() session: any,
+  ) {
+    if (session.role !== 'super_admin') {
+      throw new ForbiddenException({
+        error: 'FORBIDDEN',
+        message: 'Only Super Admin can resolve a plot dispute',
+      });
+    }
+    return this.plotsService.resolveDispute(id, dto, session);
   }
 
   @Patch(':id/price')

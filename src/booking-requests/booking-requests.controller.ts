@@ -33,7 +33,7 @@ export class BookingRequestsController {
   }
 
   @Get('my')
-  @RequirePermission('can_view_my_booking_requests')
+  @RequirePermission('can_book')
   async getMyRequests(
     @Query() query: { status?: string; page?: string; pageSize?: string },
     @CurrentSession() session: any,
@@ -51,7 +51,7 @@ export class BookingRequestsController {
 
   @Post(':id/cancel')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('can_view_my_booking_requests')
+  @RequirePermission('can_book')
   async cancelRequest(
     @Param('id') id: string,
     @CurrentSession() session: any,

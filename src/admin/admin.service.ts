@@ -292,6 +292,9 @@ export class AdminService {
     for (const item of MODULE_REGISTRY) {
       sanitizedPermissions[item.key] = Boolean(dto.permissions?.[item.key as keyof typeof dto.permissions]);
     }
+    if (sanitizedPermissions.can_book && sanitizedPermissions.can_reserve) {
+      sanitizedPermissions.can_view_my_booking_requests = true;
+    }
 
     const newAdminId = `admin-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
     const assignedBlocks = dto.assignedBlocks || [];
@@ -450,6 +453,15 @@ export class AdminService {
           ...(targetPermObj.phone ? { phone: targetPermObj.phone } : {}),
         } as Record<string, any>)
       : targetUser.permissions;
+
+    if (updatedPermissions && typeof updatedPermissions === 'object' && !Array.isArray(updatedPermissions)) {
+      const permsObj = updatedPermissions as Record<string, any>;
+      if (permsObj.can_book && permsObj.can_reserve) {
+        permsObj.can_view_my_booking_requests = true;
+      } else if (dto.permissions && (!dto.permissions.can_book || !dto.permissions.can_reserve)) {
+        permsObj.can_view_my_booking_requests = false;
+      }
+    }
 
     let passwordHash: string | undefined = undefined;
     if (dto.password && dto.password.trim().length > 0) {

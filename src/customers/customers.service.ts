@@ -1053,25 +1053,10 @@ export class CustomersService {
    * Creates Customer (minimal, credentialsPending: true) + Booking + flips Plot to booked in 1 atomic transaction.
    */
   async searchForPicker(session: any, query: string) {
-    if (!session || session.role === 'customer' || (session.role !== 'super_admin' && session.role !== 'sub_admin')) {
+    if (!session || (session.role !== 'super_admin' && session.role !== 'sub_admin')) {
       throw new ForbiddenException({
         error: 'FORBIDDEN',
         message: 'Members cannot access administrative customer search.',
-      });
-    }
-
-    const isSuper = session.role === 'super_admin';
-    const canAccess = Boolean(
-      session.permissions?.can_book ||
-      session.permissions?.can_reserve ||
-      session.permissions?.can_create_customer ||
-      session.permissions?.can_view_customers ||
-      session.permissions?.can_verify_receipts
-    );
-    if (!isSuper && !canAccess) {
-      throw new ForbiddenException({
-        error: 'FORBIDDEN',
-        message: 'You do not have permission to access customer search.',
       });
     }
 

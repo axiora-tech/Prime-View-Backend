@@ -43,6 +43,9 @@ export class BlocksService {
           allottedCount: number;
           amenityCount: number;
           disputedCount: number;
+          adjustmentCount: number;
+          suspendedCustomerCount: number;
+          reservationConflictCount: number;
           amenities: string[] | null;
         }>
       >`
@@ -57,10 +60,21 @@ export class BlocksService {
           COUNT(p.id) FILTER (WHERE p.category != 'amenity' AND p.status = 'booked' AND p."isAdjustment" = false)::int as "bookedCount",
           COUNT(p.id) FILTER (WHERE p.category != 'amenity' AND p.status = 'allotted' AND p."isAdjustment" = false)::int as "allottedCount",
           COUNT(p.id) FILTER (WHERE p.category = 'amenity')::int as "amenityCount",
-          COUNT(p.id) FILTER (WHERE p."isAdjustment" = true)::int as "disputedCount",
+          COUNT(p.id) FILTER (WHERE p.category != 'amenity' AND p.status = 'disputed' AND p."isAdjustment" = false)::int as "disputedCount",
+          COUNT(p.id) FILTER (WHERE p.category != 'amenity' AND p."isAdjustment" = true)::int as "adjustmentCount",
+          COUNT(p.id) FILTER (WHERE p.category != 'amenity' AND c."accountStatus" = 'suspended')::int as "suspendedCustomerCount",
+          COUNT(DISTINCT conf."plotId")::int as "reservationConflictCount",
           ARRAY_REMOVE(ARRAY_AGG(DISTINCT p."amenityName"), NULL) as amenities
         FROM "Block" b
         LEFT JOIN "Plot" p ON p."blockId" = b.id
+        LEFT JOIN "Customer" c ON c.id = p."currentOwnerId"
+        LEFT JOIN (
+          SELECT r."plotId"
+          FROM "Reservation" r
+          WHERE r.status = 'active' AND r."validUntil" > NOW()
+          GROUP BY r."plotId"
+          HAVING COUNT(r.id) > 1
+        ) conf ON conf."plotId" = p.id
         ${whereClause}
         GROUP BY b.id, b.name, b.description
         ORDER BY b.id ASC
@@ -79,6 +93,9 @@ export class BlocksService {
           allottedCount: block.allottedCount,
           amenityCount: block.amenityCount,
           disputedCount: block.disputedCount,
+          adjustmentCount: block.adjustmentCount,
+          suspendedCustomerCount: block.suspendedCustomerCount,
+          reservationConflictCount: block.reservationConflictCount,
           amenities:
             block.amenities && block.amenities.length > 0
               ? block.amenities

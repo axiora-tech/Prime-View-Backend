@@ -38,6 +38,46 @@ export interface SalesHistoryItem {
   registrationStatusLabel: 'Needs registration' | 'Portal issued';
 }
 
+function getPktDateBoundaries(now = new Date()) {
+  // Asia/Karachi is UTC+5 (no daylight saving)
+  const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
+  const pktNow = new Date(now.getTime() + PKT_OFFSET_MS);
+
+  const y = pktNow.getUTCFullYear();
+  const m = pktNow.getUTCMonth();
+  const d = pktNow.getUTCDate();
+
+  const startOfToday = new Date(Date.UTC(y, m, d) - PKT_OFFSET_MS);
+  const startOfTomorrow = new Date(Date.UTC(y, m, d + 1) - PKT_OFFSET_MS);
+  const startOfYesterday = new Date(Date.UTC(y, m, d - 1) - PKT_OFFSET_MS);
+  const last7 = new Date(Date.UTC(y, m, d - 7) - PKT_OFFSET_MS);
+  const last30 = new Date(Date.UTC(y, m, d - 30) - PKT_OFFSET_MS);
+  const thisMonth = new Date(Date.UTC(y, m, 1) - PKT_OFFSET_MS);
+
+  return {
+    startOfToday,
+    startOfTomorrow,
+    startOfYesterday,
+    last7,
+    last30,
+    thisMonth,
+  };
+}
+
+function parsePktDateBoundary(dateStr: string, isEnd = false): Date {
+  const parts = dateStr.trim().split('-');
+  const PKT_OFFSET_MS = 5 * 60 * 60 * 1000;
+  if (parts.length === 3) {
+    const year = parseInt(parts[0], 10);
+    const month = parseInt(parts[1], 10) - 1;
+    const day = parseInt(parts[2], 10) + (isEnd ? 1 : 0);
+    return new Date(Date.UTC(year, month, day) - PKT_OFFSET_MS);
+  }
+  const d = new Date(dateStr);
+  if (isEnd) d.setDate(d.getDate() + 1);
+  return d;
+}
+
 @Injectable()
 export class SalesService {
   private readonly logger = new Logger(SalesService.name);
@@ -77,16 +117,14 @@ export class SalesService {
         const pageSize = Math.min(Math.max(1, Number(filters.pageSize) || 10), 10000);
         const offset = (page - 1) * pageSize;
 
-        // ── Date boundaries (for "today" KPI and date filters) ──
+        // ── Date boundaries (for "today" KPI and date filters) using PKT (UTC+5) ──
         const now = new Date();
-        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-        const startOfTomorrow = new Date(startOfToday);
-        startOfTomorrow.setDate(startOfTomorrow.getDate() + 1);
+        const pktBoundaries = getPktDateBoundaries(now);
 
         // ── Build WHERE conditions ──
         const conditions: Prisma.Sql[] = [];
         conditions.push(Prisma.sql`b."status" IN ('active', 'completed', 'confirmed')`);
-        conditions.push(Prisma.sql`p."status" IN ('booked', 'allotted')`);
+        conditions.push(Prisma.sql`p."status" IN ('booked', 'allotted', 'disputed')`);
 
         // Sub-admin block scoping
         if (assignedBlocks !== null) {
@@ -111,63 +149,87 @@ export class SalesService {
           conditions.push(Prisma.sql`b."paymentType"::text = ${filters.paymentType}`);
         }
 
-        // Admin filter — resolve the single admin before building SQL
+        // Admin filter — resolve the admin before building SQL
         if (filters.adminId && filters.adminId !== 'all') {
-          const targetAdmin = await tx.adminUser.findFirst({
-            where: { OR: [{ id: filters.adminId }, { username: filters.adminId }] },
-            select: { id: true, username: true },
-          });
-          if (targetAdmin) {
-            const adminIdentifiers = Array.from(new Set([
+          const isSuperAdminFilter =
+            filters.adminId.toLowerCase() === 'superadmin' ||
+            filters.adminId.toLowerCase() === 'super_admin' ||
+            filters.adminId.toLowerCase() === 'admin' ||
+            filters.adminId === 'admin-1';
+
+          if (isSuperAdminFilter) {
+            const superAdmins = await tx.adminUser.findMany({
+              where: {
+                OR: [
+                  { role: 'super_admin' },
+                  { username: { in: ['admin', 'superadmin', 'super_admin'] } },
+                  { id: { in: ['admin-1', 'superadmin', 'super_admin'] } },
+                ],
+              },
+              select: { id: true, username: true },
+            });
+            const superAdminIds = new Set<string>([
               filters.adminId,
-              targetAdmin.id,
-              targetAdmin.username,
-            ]));
-            conditions.push(Prisma.sql`b."createdByAdminId" IN (${Prisma.join(adminIdentifiers)})`);
+              'admin-1',
+              'admin',
+              'superadmin',
+              'super_admin',
+              ...superAdmins.map((a) => a.id),
+              ...superAdmins.map((a) => a.username),
+            ]);
+            conditions.push(Prisma.sql`b."createdByAdminId" IN (${Prisma.join(Array.from(superAdminIds))})`);
           } else {
-            // Admin not found — no results can match
-            conditions.push(Prisma.sql`b."createdByAdminId" = ${filters.adminId}`);
+            const targetAdmin = await tx.adminUser.findFirst({
+              where: { OR: [{ id: filters.adminId }, { username: filters.adminId }] },
+              select: { id: true, username: true },
+            });
+            if (targetAdmin) {
+              const adminIdentifiers = Array.from(new Set([
+                filters.adminId,
+                targetAdmin.id,
+                targetAdmin.username,
+              ]));
+              conditions.push(Prisma.sql`b."createdByAdminId" IN (${Prisma.join(adminIdentifiers)})`);
+            } else {
+              // Admin not found — no results can match
+              conditions.push(Prisma.sql`b."createdByAdminId" = ${filters.adminId}`);
+            }
           }
         }
 
-        // Search filter
+        // Search filter (expanded to plot, customer, CNIC, block name, booking ID, paper reference)
         if (filters.search && filters.search.trim()) {
           const s = `%${filters.search.trim()}%`;
           conditions.push(Prisma.sql`(
             p."plotNumber" ILIKE ${s}
             OR c."fullName" ILIKE ${s}
             OR c."membershipNo" ILIKE ${s}
+            OR c."cnic" ILIKE ${s}
+            OR bl."name" ILIKE ${s}
+            OR b."id" ILIKE ${s}
+            OR b."paperInstallmentRef" ILIKE ${s}
           )`);
         }
 
-        // Date preset filter
+        // Date preset filter (using PKT boundaries)
         if (filters.datePreset && filters.datePreset !== 'all') {
           if (filters.datePreset === 'today') {
-            conditions.push(Prisma.sql`b."bookingDate" >= ${startOfToday} AND b."bookingDate" < ${startOfTomorrow}`);
+            conditions.push(Prisma.sql`b."bookingDate" >= ${pktBoundaries.startOfToday} AND b."bookingDate" < ${pktBoundaries.startOfTomorrow}`);
           } else if (filters.datePreset === 'yesterday') {
-            const startOfYesterday = new Date(startOfToday);
-            startOfYesterday.setDate(startOfYesterday.getDate() - 1);
-            conditions.push(Prisma.sql`b."bookingDate" >= ${startOfYesterday} AND b."bookingDate" < ${startOfToday}`);
+            conditions.push(Prisma.sql`b."bookingDate" >= ${pktBoundaries.startOfYesterday} AND b."bookingDate" < ${pktBoundaries.startOfToday}`);
           } else if (filters.datePreset === 'last_7_days') {
-            const last7 = new Date(startOfToday);
-            last7.setDate(last7.getDate() - 7);
-            conditions.push(Prisma.sql`b."bookingDate" >= ${last7}`);
+            conditions.push(Prisma.sql`b."bookingDate" >= ${pktBoundaries.last7}`);
           } else if (filters.datePreset === 'last_30_days') {
-            const last30 = new Date(startOfToday);
-            last30.setDate(last30.getDate() - 30);
-            conditions.push(Prisma.sql`b."bookingDate" >= ${last30}`);
+            conditions.push(Prisma.sql`b."bookingDate" >= ${pktBoundaries.last30}`);
           } else if (filters.datePreset === 'this_month') {
-            const thisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-            conditions.push(Prisma.sql`b."bookingDate" >= ${thisMonth}`);
+            conditions.push(Prisma.sql`b."bookingDate" >= ${pktBoundaries.thisMonth}`);
           }
         } else if (filters.dateFrom || filters.dateTo) {
           if (filters.dateFrom) {
-            conditions.push(Prisma.sql`b."bookingDate" >= ${new Date(filters.dateFrom)}`);
+            conditions.push(Prisma.sql`b."bookingDate" >= ${parsePktDateBoundary(filters.dateFrom, false)}`);
           }
           if (filters.dateTo) {
-            const to = new Date(filters.dateTo);
-            to.setDate(to.getDate() + 1);
-            conditions.push(Prisma.sql`b."bookingDate" < ${to}`);
+            conditions.push(Prisma.sql`b."bookingDate" < ${parsePktDateBoundary(filters.dateTo, true)}`);
           }
         }
 
@@ -175,7 +237,7 @@ export class SalesService {
 
         // ── Consolidated CTE & Aggregation: single roundtrip for KPIs, top closer, categories, and rows ──
         const consolidatedSql = Prisma.sql`
-          WITH ranked_bookings AS (
+          WITH all_sales AS (
             SELECT
               b."id",
               b."bookingDate",
@@ -197,35 +259,31 @@ export class SalesService {
               COALESCE(
                 NULLIF((b."installmentPlan"->>'totalPayment')::numeric, 0),
                 p."price"
-              ) AS sale_price,
-              ROW_NUMBER() OVER (PARTITION BY b."plotId" ORDER BY b."bookingDate" DESC) AS rn
+              ) AS sale_price
             FROM "Booking" b
             JOIN "Plot" p ON p."id" = b."plotId"
             JOIN "Block" bl ON bl."id" = p."blockId"
             JOIN "Customer" c ON c."id" = b."customerId"
             ${whereClause}
           ),
-          latest_sales AS (
-            SELECT * FROM ranked_bookings WHERE rn = 1
-          ),
           kpi_summary AS (
             SELECT
               COUNT(*)::bigint AS "totalPlotsSold",
               COALESCE(SUM(sale_price), 0)::float AS "totalRevenuePkr",
-              COUNT(*) FILTER (WHERE "bookingDate" >= ${startOfToday} AND "bookingDate" < ${startOfTomorrow})::bigint AS "todayPlotsSold",
-              COALESCE(SUM(sale_price) FILTER (WHERE "bookingDate" >= ${startOfToday} AND "bookingDate" < ${startOfTomorrow}), 0)::float AS "todayRevenuePkr"
-            FROM latest_sales
+              COUNT(*) FILTER (WHERE "bookingDate" >= ${pktBoundaries.startOfToday} AND "bookingDate" < ${pktBoundaries.startOfTomorrow})::bigint AS "todayPlotsSold",
+              COALESCE(SUM(sale_price) FILTER (WHERE "bookingDate" >= ${pktBoundaries.startOfToday} AND "bookingDate" < ${pktBoundaries.startOfTomorrow}), 0)::float AS "todayRevenuePkr"
+            FROM all_sales
           ),
           top_closer AS (
             SELECT "createdByAdminId", COUNT(*)::bigint AS cnt, COALESCE(SUM(sale_price), 0)::float AS rev
-            FROM latest_sales
+            FROM all_sales
             GROUP BY "createdByAdminId"
             ORDER BY cnt DESC, rev DESC
             LIMIT 1
           ),
           category_summary AS (
             SELECT "category"::text AS "category", COUNT(*)::bigint AS cnt, COALESCE(SUM(sale_price), 0)::float AS rev
-            FROM latest_sales
+            FROM all_sales
             GROUP BY "category"
           ),
           paged_rows AS (
@@ -234,7 +292,7 @@ export class SalesService {
               "createdByAdminId", "plotNumber", "blockId", "blockName",
               "category", "size", "price"::float, "cid", "customerName",
               "membershipNo", "registrationStatus", sale_price::float
-            FROM latest_sales
+            FROM all_sales
             ORDER BY "bookingDate" DESC
             LIMIT ${pageSize} OFFSET ${offset}
           )
@@ -323,6 +381,9 @@ export class SalesService {
           const tc = topCloserRows[0];
           // Load the top closer admin if not already in adminMap
           let tcAdmin = adminMap.get(tc.createdByAdminId);
+          if (!tcAdmin && ['admin', 'admin-1', 'superadmin', 'super_admin'].includes(String(tc.createdByAdminId || '').toLowerCase())) {
+            tcAdmin = { id: tc.createdByAdminId, username: 'admin', fullName: 'Super Administrator', role: 'super_admin' };
+          }
           if (!tcAdmin) {
             const tcUser = await tx.adminUser.findFirst({
               where: { OR: [{ id: tc.createdByAdminId }, { username: tc.createdByAdminId }] },
@@ -355,11 +416,13 @@ export class SalesService {
           const bookingDate = new Date(r.bookingDate);
           const price = Number(r.sale_price || 0);
 
+          const isSuperAdminId = ['admin', 'admin-1', 'superadmin', 'super_admin'].includes(String(r.createdByAdminId || '').toLowerCase());
+          const officerRole: 'super_admin' | 'sub_admin' = isSuperAdminId ? 'super_admin' : 'sub_admin';
           const officer = adminMap.get(r.createdByAdminId) || {
             id: r.createdByAdminId,
-            username: r.createdByAdminId,
-            fullName: r.createdByAdminId,
-            role: 'sub_admin' as const,
+            username: isSuperAdminId ? 'admin' : r.createdByAdminId,
+            fullName: isSuperAdminId ? 'Super Administrator' : r.createdByAdminId,
+            role: officerRole,
           };
 
           const isRegistered = r.registrationStatus === 'complete';

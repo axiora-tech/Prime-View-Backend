@@ -4,7 +4,7 @@ import { ALLOW_CUSTOMER_KEY } from '../../common/decorators/allow-customer.decor
 
 @Injectable()
 export class PermissionScopeGuard implements CanActivate {
-  constructor(private reflector: Reflector) {}
+  constructor(private reflector: Reflector) { }
 
   canActivate(context: ExecutionContext): boolean {
     const request = context.switchToHttp().getRequest();
@@ -55,8 +55,8 @@ export class PermissionScopeGuard implements CanActivate {
           throw new ForbiddenException({ reason: 'PERMISSION_DENIED', message: 'You do not have permission to view the master plan' });
         }
       }
-      // 1b. Reserve, Book, Sort Reservations (write actions)
-      else if (['can_reserve', 'can_book', 'can_sort_reservations'].includes(requiredPermission)) {
+      // 1b. Reserve, Book, Sort Reservations (write actions) & Booking Requests
+      else if (['can_reserve', 'can_book', 'can_sort_reservations', 'can_view_my_booking_requests'].includes(requiredPermission)) {
         const canWrite = Boolean(
           session.permissions?.can_reserve &&
           session.permissions?.can_book

@@ -34,7 +34,6 @@ export class CustomersController {
   constructor(private readonly customersService: CustomersService) {}
 
   @Get('picker-search')
-  @RequirePermission('can_view_customers')
   async searchForPicker(
     @CurrentSession() session: any,
     @Query('q') q: string,
@@ -43,7 +42,6 @@ export class CustomersController {
   }
 
   @Get('match')
-  @RequirePermission('can_view_customers')
   async matchCustomer(
     @CurrentSession() session: any,
     @Query('cnic') cnic?: string,
