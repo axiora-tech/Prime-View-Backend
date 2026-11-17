@@ -1629,10 +1629,7 @@ export class ReceiptsService {
         // ── 3. STRICT LOCK ORDER: booking → payment(s) by id → receipt ──────
         // A. Booking lock
         if (preReceipt.bookingId) {
-          await tx.$executeRawUnsafe(
-            `SELECT 1 FROM "Booking" WHERE id = $1 FOR UPDATE`,
-            preReceipt.bookingId
-          );
+          await tx.$queryRaw`SELECT 1 FROM "Booking" WHERE id = ${preReceipt.bookingId} FOR UPDATE;`;
         }
 
         // B. Payment(s) lock sorted by id ASC
@@ -1655,17 +1652,11 @@ export class ReceiptsService {
         }
         const uniqueSortedPaymentIds = Array.from(new Set(paymentIdsToLock)).sort();
         for (const pid of uniqueSortedPaymentIds) {
-          await tx.$executeRawUnsafe(
-            `SELECT 1 FROM "PaymentRecord" WHERE id = $1 FOR UPDATE`,
-            pid
-          );
+          await tx.$queryRaw`SELECT 1 FROM "PaymentRecord" WHERE id = ${pid} FOR UPDATE;`;
         }
 
         // C. Receipt lock
-        await tx.$executeRawUnsafe(
-          `SELECT 1 FROM "ReceiptSubmission" WHERE id = $1 FOR UPDATE`,
-          receiptId
-        );
+        await tx.$queryRaw`SELECT 1 FROM "ReceiptSubmission" WHERE id = ${receiptId} FOR UPDATE;`;
 
         // Re-check after receipt lock that it is still pending
         const receipt = await tx.receiptSubmission.findUnique({
@@ -2817,15 +2808,31 @@ export class ReceiptsService {
     const strikeReasonStr = (dto.strikeReason || reasonStr).trim();
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
-      // 1. Update Receipt
-      const updatedReceipt = await tx.receiptSubmission.update({
-        where: { id: receiptId },
+      // 1. Atomic Pessimistic Lock & Conditional Update: transition must be strictly pending -> rejected
+      await tx.$queryRaw`SELECT 1 FROM "ReceiptSubmission" WHERE id = ${receiptId} FOR UPDATE;`;
+
+      const updateResult = await tx.receiptSubmission.updateMany({
+        where: {
+          id: receiptId,
+          status: 'pending',
+        },
         data: {
           status: 'rejected',
           rejectionReason: reasonStr,
           verifiedByAdminId: session.adminId || session.username,
           verifiedAt: now,
         },
+      });
+
+      if (updateResult.count !== 1) {
+        throw new ConflictException({
+          error: 'ALREADY_PROCESSED',
+          message: 'Receipt has already been processed or is not in pending status.',
+        });
+      }
+
+      const updatedReceipt = await tx.receiptSubmission.findUnique({
+        where: { id: receiptId },
         select: lightweightReceiptSelect,
       });
 
