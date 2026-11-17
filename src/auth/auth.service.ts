@@ -95,7 +95,11 @@ export class AuthService {
 
   async adminLogin(username: string, pass: string) {
     if (!username || !pass) {
-      throw new UnauthorizedException('Invalid credentials.');
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect username or password. Please check your credentials and try again.',
+      });
     }
 
     this.checkAccountBurst(`admin:${username.toLowerCase().trim()}`);
@@ -113,14 +117,22 @@ export class AuthService {
     if (!user) {
       // Execute dummy bcrypt comparison to neutralize username enumeration timing attacks
       await bcrypt.compare(pass, AuthService.DUMMY_BCRYPT_HASH);
-      throw new UnauthorizedException('Invalid credentials.');
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect username or password. Please check your credentials and try again.',
+      });
     }
 
     const now = new Date();
     const status = this.calculateEffectiveFailures(user.failedLoginAttempts, user.lockedUntil, now);
 
     if (status.isLocked) {
-      throw new UnauthorizedException('Account locked due to too many failed attempts.');
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'ACCOUNT_LOCKED',
+        message: 'Account locked due to too many failed attempts.',
+      });
     }
 
     const isMatch = await bcrypt.compare(pass, user.passwordHash);
@@ -164,7 +176,11 @@ export class AuthService {
         // Drop that failure. Write none of its text into the response, the log, or any database column.
       }
 
-      throw new UnauthorizedException('Invalid credentials.');
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect username or password. Please check your credentials and try again.',
+      });
     }
 
     // A correct password clears that account’s failures
@@ -217,7 +233,11 @@ export class AuthService {
 
   async memberLogin(membershipNo: string, pass: string) {
     if (!membershipNo || !pass) {
-      throw new UnauthorizedException('Invalid credentials.');
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect username or password. Please check your credentials and try again.',
+      });
     }
 
     this.checkAccountBurst(`member:${membershipNo.toLowerCase().trim()}`);
@@ -231,7 +251,11 @@ export class AuthService {
     );
 
     if (!customer) {
-      throw new UnauthorizedException('Invalid credentials.');
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect username or password. Please check your credentials and try again.',
+      });
     }
 
     if (customer.accountStatus === 'suspended') {
@@ -281,11 +305,19 @@ export class AuthService {
     const status = this.calculateEffectiveFailures(customer.failedLoginAttempts, customer.lockedUntil, now);
 
     if (status.isLocked) {
-      throw new UnauthorizedException('Account locked due to too many failed attempts.');
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'ACCOUNT_LOCKED',
+        message: 'Account locked due to too many failed attempts.',
+      });
     }
 
     if (!customer.passwordHash) {
-      throw new UnauthorizedException('Invalid credentials.');
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect username or password. Please check your credentials and try again.',
+      });
     }
 
     const isMatch = await bcrypt.compare(pass, customer.passwordHash);
@@ -327,7 +359,11 @@ export class AuthService {
         // Drop that failure.
       }
 
-      throw new UnauthorizedException('Invalid credentials.');
+      throw new UnauthorizedException({
+        statusCode: 401,
+        error: 'INVALID_CREDENTIALS',
+        message: 'Incorrect username or password. Please check your credentials and try again.',
+      });
     }
 
     // A correct password clears that account’s failures

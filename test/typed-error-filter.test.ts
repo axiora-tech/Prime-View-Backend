@@ -342,6 +342,28 @@ describe('TypedErrorFilter Response Formatting Tests', () => {
     assert.equal(mockHost.response.body.message, 'Your session has expired. Please sign in again.');
   });
 
+  test('6b. Handles 401 Unauthorized with invalid credentials returning clear error message', () => {
+    const filter = new TypedErrorFilter();
+    const mockHost = createMockHost();
+
+    filter.catch(new UnauthorizedException('Invalid credentials.'), mockHost as any);
+
+    assert.equal(mockHost.response.statusCode, HttpStatus.UNAUTHORIZED);
+    assert.equal(mockHost.response.body.error, 'INVALID_CREDENTIALS');
+    assert.equal(mockHost.response.body.message, 'Incorrect username or password. Please check your credentials and try again.');
+  });
+
+  test('6c. Handles 401 Unauthorized with account locked returning account locked error message', () => {
+    const filter = new TypedErrorFilter();
+    const mockHost = createMockHost();
+
+    filter.catch(new UnauthorizedException('Account locked due to too many failed attempts.'), mockHost as any);
+
+    assert.equal(mockHost.response.statusCode, HttpStatus.UNAUTHORIZED);
+    assert.equal(mockHost.response.body.error, 'ACCOUNT_LOCKED');
+    assert.equal(mockHost.response.body.message, 'Account locked due to too many failed attempts.');
+  });
+
   test('7. Handles 403 Forbidden preserving suspension message', () => {
     const filter = new TypedErrorFilter();
     const mockHost = createMockHost();

@@ -299,6 +299,45 @@ export class TypedErrorFilter implements ExceptionFilter {
 
       // 401 Unauthorized
       if (status === HttpStatus.UNAUTHORIZED) {
+        const exceptionResponse = exception.getResponse();
+        let rawMessage: any = '';
+        let rawError = 'UNAUTHORIZED';
+
+        if (typeof exceptionResponse === 'object' && exceptionResponse !== null) {
+          rawMessage = (exceptionResponse as any).message || (exceptionResponse as any).error || '';
+          rawError = (exceptionResponse as any).error || rawError;
+        } else if (typeof exceptionResponse === 'string') {
+          rawMessage = exceptionResponse;
+        }
+
+        const formattedMsg = Array.isArray(rawMessage) ? rawMessage.join(', ') : (rawMessage || '');
+        const lowerMsg = formattedMsg.toLowerCase().trim();
+
+        // 1. Account locked error
+        if (rawError === 'ACCOUNT_LOCKED' || lowerMsg.includes('account locked')) {
+          return response.status(HttpStatus.UNAUTHORIZED).json({
+            statusCode: HttpStatus.UNAUTHORIZED,
+            error: 'ACCOUNT_LOCKED',
+            message: 'Account locked due to too many failed attempts.',
+          });
+        }
+
+        // 2. Invalid credentials (wrong username or wrong password on login)
+        if (
+          rawError === 'INVALID_CREDENTIALS' ||
+          lowerMsg === 'invalid credentials.' ||
+          lowerMsg === 'invalid credentials' ||
+          lowerMsg.includes('incorrect username or password') ||
+          lowerMsg.includes('invalid credential')
+        ) {
+          return response.status(HttpStatus.UNAUTHORIZED).json({
+            statusCode: HttpStatus.UNAUTHORIZED,
+            error: 'INVALID_CREDENTIALS',
+            message: 'Incorrect username or password. Please check your credentials and try again.',
+          });
+        }
+
+        // 3. Genuine session expired / unauthorized on protected endpoints
         return response.status(HttpStatus.UNAUTHORIZED).json({
           statusCode: HttpStatus.UNAUTHORIZED,
           error: 'UNAUTHORIZED',
