@@ -610,21 +610,6 @@ export class BookingRequestsService {
         },
       });
 
-      if (request.receiptFileUrl) {
-        await tx.customerDocument.create({
-          data: {
-            customerId: customer.id,
-            bookingId: booking.id,
-            type: DocumentType.other,
-            label: 'Quick Booking Payment Receipt',
-            fileName: `Quick_Booking_Receipt_${plot.plotNumber}.jpg`,
-            fileUrl: request.receiptFileUrl.trim(),
-            fileSizeKb: 512,
-            uploadedById: session.adminId || session.username,
-          },
-        });
-      }
-
       // Update Plot status to booked & clear locks
       await updatePlotStatus(tx, {
         plotId: plot.id,

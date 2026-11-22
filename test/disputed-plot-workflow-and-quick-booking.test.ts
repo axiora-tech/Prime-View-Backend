@@ -3,6 +3,7 @@ import * as assert from 'node:assert/strict';
 import { CustomersService } from '../src/customers/customers.service';
 import { BookingRequestsService } from '../src/booking-requests/booking-requests.service';
 import { PlotsService } from '../src/plots/plots.service';
+import { StorageService } from '../src/storage/storage.service';
 import { PlotStatus, PaymentType, FeeType, PaymentStatus, DocumentType } from '@prisma/client';
 
 describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () => {
@@ -136,6 +137,32 @@ describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () =
           },
         },
         booking: {
+          findUnique: async ({ where }: any) => {
+            const b = bookings.find((x) => x.id === where.id);
+            if (!b) return null;
+            const p = plots.find((pl) => pl.id === b.plotId);
+            return { ...b, plot: p ? { blockId: p.blockId } : null };
+          },
+          findFirst: async ({ where }: any) => {
+            let res = [...bookings];
+            if (where?.OR) {
+              res = res.filter((b) =>
+                where.OR.some((cond: any) => {
+                  if (cond.receiptFileUrl?.contains) {
+                    return b.receiptFileUrl && b.receiptFileUrl.includes(cond.receiptFileUrl.contains);
+                  }
+                  if (cond.receiptFileUrl) {
+                    return b.receiptFileUrl === cond.receiptFileUrl;
+                  }
+                  return false;
+                }),
+              );
+            }
+            if (res.length === 0) return null;
+            const b = res[0];
+            const p = plots.find((pl) => pl.id === b.plotId);
+            return { ...b, plot: p ? { blockId: p.blockId } : null };
+          },
           findMany: async ({ where }: any) => {
             let res = [...bookings];
             if (where.customerId) res = res.filter((b) => b.customerId === where.customerId);
@@ -148,7 +175,16 @@ describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () =
             return { ...row };
           },
         },
+        receiptSubmission: {
+          findFirst: async () => null,
+        },
         bookingRequest: {
+          findUnique: async ({ where }: any) => {
+            const r = bookingRequests.find((x) => x.id === where.id);
+            if (!r) return null;
+            const p = plots.find((pl) => pl.id === r.plotId);
+            return { ...r, plot: p ? { ...p } : null };
+          },
           count: async ({ where }: any = {}) => {
             let res = [...bookingRequests];
             if (where?.status) res = res.filter((x) => x.status === where.status);
@@ -184,6 +220,12 @@ describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () =
             bookingRequests.push(row);
             return { ...row };
           },
+          update: async ({ where, data }: any) => {
+            const idx = bookingRequests.findIndex((x) => x.id === where.id);
+            if (idx === -1) throw new Error('BookingRequest not found');
+            bookingRequests[idx] = { ...bookingRequests[idx], ...data };
+            return { ...bookingRequests[idx] };
+          },
         },
         paymentRecord: {
           findMany: async ({ where }: any) => {
@@ -199,6 +241,14 @@ describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () =
         },
         customerDocument: {
           create: async ({ data }: any) => {
+            // Strictly simulate PostgreSQL trigger trg_customer_document_photo_guard
+            if (data.type !== DocumentType.applicant_photo && data.type !== 'applicant_photo') {
+              const err: any = new Error(
+                `Policy Violation: Prime View customer documents accept only applicant_photo. Provided type: "${data.type}".`,
+              );
+              err.code = '23514';
+              throw err;
+            }
             const row = { id: data.id || `cd-${Date.now()}`, ...data };
             customerDocuments.push(row);
             return { ...row };
@@ -541,11 +591,10 @@ describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () =
     assert.equal(res.booking.receiptFileUrl, 'receipts/zubair_deposit_123.jpg');
     assert.equal(res.booking.paymentReference, null, 'Payment reference must be null when not provided');
 
-    // Confirm receipt document was created
-    const doc = customerDocuments.find((cd) => cd.customerId === res.customer.id);
-    assert.ok(doc, 'Customer document must be attached for uploaded receipt');
-    assert.equal(doc.fileUrl, 'receipts/zubair_deposit_123.jpg');
-    assert.equal(doc.label, 'Quick Booking Payment Receipt');
+    // Confirm receipt was persisted on booking (and not as CustomerDocument, which strictly accepts only applicant_photo per DB guard trigger)
+    assert.equal(res.booking.receiptFileUrl, 'receipts/zubair_deposit_123.jpg');
+    const doc = customerDocuments.find((cd) => cd.customerId === res.customer.id && cd.type !== DocumentType.applicant_photo);
+    assert.equal(doc, undefined, 'Customer document table must not receive non-photo documents');
   });
 
   test('Scenario 7: Duplicate booking protection rejects booking or reservation attempts on pending plots', async () => {
@@ -699,5 +748,205 @@ describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () =
     assert.equal(bookingRes.ok, true);
     // Explicit PostgreSQL row lock MUST have been acquired on plot-avail-1
     assert.ok(lockedPlotIds.includes('plot-avail-1'), 'createMinimalBooking must acquire pessimistic Plot row lock');
+  });
+
+  test('Scenario 10: Quick Booking with receipt vs without receipt & StorageService access authorization', async () => {
+    setupTestState();
+    const mockPrisma = createMockPrisma();
+    const customersService = new CustomersService(mockPrisma as any, mockRealtime as any);
+    const storageService = new StorageService(mockPrisma as any);
+
+    // 1. Quick Booking WITH receipt image
+    const withReceiptRes = await customersService.createMinimalBooking(
+      {
+        plotId: 'plot-avail-1',
+        customerName: 'Tariq Mehmood',
+        phone: '03001234567',
+        city: 'Rawalpindi',
+        paymentMethod: 'Bank',
+        initialPaymentType: 'Down Payment',
+        receiptStorageKey: 'receipts/tariq_slip.png',
+        plotPrice: 3000000,
+      },
+      superAdminSession
+    );
+
+    assert.equal(withReceiptRes.ok, true);
+    assert.equal(withReceiptRes.booking.receiptFileUrl, 'receipts/tariq_slip.png');
+    // Ensure no CustomerDocument was created (strictly adhering to applicant_photo constraint)
+    assert.equal(customerDocuments.length, 0);
+
+    // Test StorageService.assertDocumentAccess (via generateSignedViewUrl)
+    // a. Super Admin access -> allowed
+    const saView = await storageService.generateSignedViewUrl(
+      { bucket: 'receipts', key: 'receipts/tariq_slip.png' },
+      superAdminSession
+    );
+    assert.equal(saView.ok, true);
+    assert.ok(saView.viewUrl.includes('receipts/tariq_slip.png'));
+
+    // b. Assigned Sub Admin (block-a) -> allowed
+    const subView = await storageService.generateSignedViewUrl(
+      { bucket: 'receipts', key: 'receipts/tariq_slip.png' },
+      subAdminSession
+    );
+    assert.equal(subView.ok, true);
+
+    // c. Unassigned Sub Admin (outside block) -> forbidden
+    const unassignedSubSession = {
+      ...subAdminSession,
+      assignedBlocks: ['other-block-xyz'],
+    };
+    await assert.rejects(
+      async () => {
+        await storageService.generateSignedViewUrl(
+          { bucket: 'receipts', key: 'receipts/tariq_slip.png' },
+          unassignedSubSession
+        );
+      },
+      (err: any) => err.status === 403
+    );
+
+    // d. Matching customer -> allowed
+    const matchingCustSession = {
+      role: 'customer',
+      customerId: withReceiptRes.customer.id,
+    };
+    const custView = await storageService.generateSignedViewUrl(
+      { bucket: 'receipts', key: 'receipts/tariq_slip.png' },
+      matchingCustSession
+    );
+    assert.equal(custView.ok, true);
+
+    // e. Non-matching customer -> forbidden
+    const otherCustSession = {
+      role: 'customer',
+      customerId: 'other-cust-id-999',
+    };
+    await assert.rejects(
+      async () => {
+        await storageService.generateSignedViewUrl(
+          { bucket: 'receipts', key: 'receipts/tariq_slip.png' },
+          otherCustSession
+        );
+      },
+      (err: any) => err.status === 403
+    );
+
+    // 2. Quick Booking WITHOUT receipt image
+    plots.push({
+      id: 'plot-avail-2',
+      plotNumber: '302',
+      blockId: 'block-a',
+      status: PlotStatus.available,
+      price: 3000000,
+      size: '5 Marla',
+      category: 'residential',
+      currentOwnerId: null,
+      lockedBy: null,
+      lockedByName: null,
+      lockedAt: null,
+      lockReason: null,
+      version: 0,
+    });
+
+    const withoutReceiptRes = await customersService.createMinimalBooking(
+      {
+        plotId: 'plot-avail-2',
+        customerName: 'Kashif Ali',
+        phone: '03007654321',
+        city: 'Lahore',
+        paymentMethod: 'Cash',
+        initialPaymentType: 'Down Payment',
+        plotPrice: 3000000,
+      },
+      superAdminSession
+    );
+
+    assert.equal(withoutReceiptRes.ok, true);
+    assert.equal(withoutReceiptRes.booking.receiptFileUrl, null);
+    assert.equal(customerDocuments.length, 0);
+  });
+
+  test('Scenario 11: Booking Request Approval with receipt vs without receipt & StorageService access', async () => {
+    setupTestState();
+    const mockPrisma = createMockPrisma();
+    const bookingRequestsService = new BookingRequestsService(mockPrisma as any, mockRealtime as any);
+    const storageService = new StorageService(mockPrisma as any);
+
+    // 1. Sub-admin creates Booking Request WITH receipt image
+    const reqWithReceipt = await bookingRequestsService.createRequest(
+      {
+        plotId: 'plot-avail-1',
+        customerName: 'Imran Abbas',
+        phone: '03331122334',
+        city: 'Karachi',
+        price: 3000000,
+        paymentMethod: 'Bank',
+        initialPaymentType: 'Down Payment',
+        receiptStorageKey: 'receipts/imran_transfer_proof.pdf',
+        paymentReference: 'PAY-REF-99881',
+      },
+      subAdminSession
+    );
+    assert.equal(reqWithReceipt.ok, true);
+    assert.equal(reqWithReceipt.request.receiptFileUrl, 'receipts/imran_transfer_proof.pdf');
+
+    // Super Admin approves request WITH receipt
+    const approveWithRes = await bookingRequestsService.approveRequest(reqWithReceipt.request.id, superAdminSession);
+    assert.equal(approveWithRes.ok, true);
+    const approvedBooking1 = bookings.find((b) => b.id === approveWithRes.bookingId);
+    assert.ok(approvedBooking1, 'Approved booking must be created');
+    assert.equal(approvedBooking1.receiptFileUrl, 'receipts/imran_transfer_proof.pdf');
+    // Ensure no CustomerDocument was created
+    assert.equal(customerDocuments.length, 0);
+
+    // Verify StorageService authorizes viewing the approved booking's receipt
+    const saView = await storageService.generateSignedViewUrl(
+      { bucket: 'receipts', key: 'receipts/imran_transfer_proof.pdf' },
+      superAdminSession
+    );
+    assert.equal(saView.ok, true);
+    assert.ok(saView.viewUrl.includes('receipts/imran_transfer_proof.pdf'));
+
+    // 2. Sub-admin creates Booking Request WITHOUT receipt image
+    plots.push({
+      id: 'plot-avail-3',
+      plotNumber: '303',
+      blockId: 'block-a',
+      status: PlotStatus.available,
+      price: 3000000,
+      size: '5 Marla',
+      category: 'residential',
+      currentOwnerId: null,
+      lockedBy: null,
+      lockedByName: null,
+      lockedAt: null,
+      lockReason: null,
+      version: 0,
+    });
+
+    const reqWithoutReceipt = await bookingRequestsService.createRequest(
+      {
+        plotId: 'plot-avail-3',
+        customerName: 'Bilal Farooq',
+        phone: '03335566778',
+        city: 'Faisalabad',
+        price: 3000000,
+        paymentMethod: 'Cash',
+        initialPaymentType: 'Down Payment',
+      },
+      subAdminSession
+    );
+    assert.equal(reqWithoutReceipt.ok, true);
+    assert.equal(reqWithoutReceipt.request.receiptFileUrl, null);
+
+    // Super Admin approves request WITHOUT receipt
+    const approveWithoutRes = await bookingRequestsService.approveRequest(reqWithoutReceipt.request.id, superAdminSession);
+    assert.equal(approveWithoutRes.ok, true);
+    const approvedBooking2 = bookings.find((b) => b.id === approveWithoutRes.bookingId);
+    assert.ok(approvedBooking2, 'Approved booking must be created');
+    assert.equal(approvedBooking2.receiptFileUrl, null);
+    assert.equal(customerDocuments.length, 0);
   });
 });

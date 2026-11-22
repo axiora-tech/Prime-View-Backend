@@ -1847,22 +1847,6 @@ export class CustomersService {
         },
       });
 
-      if (dto.receiptStorageKey || dto.receiptFileUrl) {
-        const fileKey = (dto.receiptStorageKey || dto.receiptFileUrl)!.trim();
-        await tx.customerDocument.create({
-          data: {
-            customerId: customer.id,
-            bookingId: newBooking.id,
-            type: DocumentType.other,
-            label: 'Quick Booking Payment Receipt',
-            fileName: `Quick_Booking_Receipt_${plot.plotNumber}.jpg`,
-            fileUrl: fileKey,
-            fileSizeKb: 512,
-            uploadedById: session.adminId || session.username,
-          },
-        });
-      }
-
       // 3. Flip Plot to booked & clear locks (Do not allot, do not mark plot price paid, do not call maybeAllotIfFullyPaid)
       const targetPlotStatus = PlotStatus.booked;
 
