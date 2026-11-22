@@ -26,5 +26,9 @@ export class UpdateAdminProfileDto {
 
   @IsOptional()
   @IsString()
+  designation?: string;
+
+  @IsOptional()
+  @IsString()
   avatarUrl?: string;
 }

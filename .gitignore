@@ -37,3 +37,4 @@ scripts/
 
 # database dumps
 *.sql
+!prisma/migrations/**/*.sql

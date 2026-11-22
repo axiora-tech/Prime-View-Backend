@@ -302,8 +302,8 @@ export class InventoryService {
           COUNT(DISTINCT CASE WHEN psh."toStatus" = 'booked' AND psh."changedAt" >= ${fromStart} AND psh."changedAt" <= ${toEnd} THEN psh."plotId" END) as booked,
           COUNT(DISTINCT CASE WHEN psh."toStatus" = 'allotted' AND psh."changedAt" >= ${fromStart} AND psh."changedAt" <= ${toEnd} THEN psh."plotId" END) as allotted,
           COUNT(DISTINCT CASE WHEN psh."toStatus" = 'reserved' AND psh."changedAt" >= ${fromStart} AND psh."changedAt" <= ${toEnd} THEN psh."plotId" END) as reserved,
-          COUNT(DISTINCT CASE WHEN COALESCE(latest."toStatus", p."status") = 'available' THEN p."id" END) as available,
-          COUNT(DISTINCT CASE WHEN COALESCE(latest."toStatus", p."status") = 'disputed' THEN p."id" END) as disputed
+          COUNT(DISTINCT CASE WHEN p."isAdjustment" = false AND COALESCE(latest."toStatus", pe."fromStatus", p."status") = 'available' THEN p."id" END) as available,
+          COUNT(DISTINCT CASE WHEN p."isAdjustment" = false AND COALESCE(latest."toStatus", pe."fromStatus", p."status") = 'disputed' THEN p."id" END) as disputed
         FROM "Plot" p
         LEFT JOIN "PlotStatusHistory" psh ON psh."plotId" = p."id"
         LEFT JOIN (
@@ -314,6 +314,13 @@ export class InventoryService {
           WHERE psh."changedAt" <= ${toEnd}
             AND p2."blockId" IN (${Prisma.join(allBlockIds)})
         ) latest ON latest."plotId" = p."id" AND latest.rn = 1
+        LEFT JOIN (
+          SELECT DISTINCT ON (psh."plotId") psh."plotId", psh."fromStatus"
+          FROM "PlotStatusHistory" psh
+          JOIN "Plot" p3 ON p3."id" = psh."plotId"
+          WHERE p3."blockId" IN (${Prisma.join(allBlockIds)})
+          ORDER BY psh."plotId", psh."changedAt" ASC
+        ) pe ON pe."plotId" = p."id"
         WHERE p."blockId" IN (${Prisma.join(allBlockIds)})
           AND p."category" != 'amenity'
         GROUP BY p."blockId"
@@ -373,6 +380,13 @@ export class InventoryService {
         }>>`
           WITH m_list AS (
             ${Prisma.join(monthSqlRows, ' UNION ALL ')}
+          ),
+          plot_earliest AS (
+            SELECT DISTINCT ON (psh."plotId") psh."plotId", psh."fromStatus"
+            FROM "PlotStatusHistory" psh
+            JOIN "Plot" p ON p."id" = psh."plotId"
+            WHERE p."blockId" IN (${Prisma.join(allBlockIds)})
+            ORDER BY psh."plotId", psh."changedAt" ASC
           )
           SELECT
             m.month,
@@ -405,9 +419,11 @@ export class InventoryService {
                 AND p2."blockId" IN (${Prisma.join(allBlockIds)})
               ORDER BY psh."plotId", psh."changedAt" DESC
             ) latest ON latest."plotId" = p."id"
+            LEFT JOIN plot_earliest pe ON pe."plotId" = p."id"
             WHERE p."blockId" IN (${Prisma.join(allBlockIds)})
               AND p."category" != 'amenity'
-              AND COALESCE(latest."toStatus", p."status") = 'available'
+              AND p."isAdjustment" = false
+              AND COALESCE(latest."toStatus", pe."fromStatus", p."status") = 'available'
           ) avail ON TRUE
           ORDER BY m.m_start ASC
         `;

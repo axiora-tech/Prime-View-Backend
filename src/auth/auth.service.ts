@@ -222,6 +222,7 @@ export class AuthService {
       username: user.username,
       fullName: user.fullName,
       role: user.role,
+      designation: user.designation || (user.role === 'super_admin' ? 'General Secretary' : ''),
       assignedBlocks: user.assignments.map(a => a.blockId),
       permissions: user.permissions,
     };

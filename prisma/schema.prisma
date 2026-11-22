@@ -148,6 +148,8 @@ model Plot {
   adjustmentReason String?
   adjustmentDate   DateTime?
   adjustmentBy     String?
+  preDisputeStatus PlotStatus?
+  disputeCustomerId String?
   currentOwnerId   String?
   currentOwner     Customer?     @relation(fields: [currentOwnerId], references: [id])
   lockedBy         String?
@@ -166,6 +168,7 @@ model Plot {
   @@index([plotNumber])
   @@index([blockId])
   @@index([currentOwnerId])
+  @@index([disputeCustomerId])
 }
 
 model PlotStatusHistory {
@@ -189,6 +192,7 @@ model AdminUser {
   username            String            @unique
   email               String            @unique
   fullName            String
+  designation         String?
   passwordHash        String
   role                AdminRole
   status              String            @default("active")
@@ -311,6 +315,9 @@ model Booking {
   confirmationDate    DateTime?
   paperInstallmentRef String?
   paymentReference    String?
+  paymentMethod       String?
+  initialPaymentType  String?
+  receiptFileUrl      String?
   installmentPlan     Json? // { totalPayment, downpayment, planYears, paidAfterEveryMonths, numberOfInstallments }
   createdByAdminId    String
   payments            PaymentRecord[]
@@ -544,7 +551,10 @@ model BookingRequest {
   phone               String
   cnic                String?
   email               String?
-  paymentReference    String
+  paymentReference    String?
+  paymentMethod       String?
+  initialPaymentType  String?
+  receiptFileUrl      String?
   price               Decimal      @db.Decimal(14, 2)
   matchedCustomerId   String?
   matchedCustomer     Customer?    @relation(fields: [matchedCustomerId], references: [id], onDelete: SetNull)

@@ -214,6 +214,25 @@ export class CustomersService {
       });
     }
 
+    if (plot.lockReason === 'booking_request_pending') {
+      throw new ConflictException({
+        error: 'BOOKING_REQUEST_PENDING',
+        message: 'A booking request is currently pending for this plot.',
+      });
+    }
+
+    const pendingBookingReq = await this.prisma.withScopedSession(session, async (tx) => {
+      return tx.bookingRequest.findFirst({
+        where: { plotId: plot.id, status: 'pending' },
+      });
+    });
+    if (pendingBookingReq) {
+      throw new ConflictException({
+        error: 'BOOKING_REQUEST_PENDING',
+        message: 'A booking request is currently pending for this plot.',
+      });
+    }
+
     if (plot.status === PlotStatus.booked || plot.status === PlotStatus.allotted) {
       throw new ConflictException({
         error: 'PLOT_ALREADY_BOOKED',
@@ -237,10 +256,10 @@ export class CustomersService {
           },
         });
       });
-      if (!res) {
+      if (!res || (res.validUntil && new Date(res.validUntil) <= new Date()) || res.status === ReservationStatus.expired) {
         throw new BadRequestException({
-          error: 'INVALID_RESERVATION',
-          message: 'Active reservation not found for this plot.',
+          error: 'RESERVATION_EXPIRED',
+          message: 'This reservation has expired and cannot be moved to booked.',
         });
       }
     } else {
@@ -436,7 +455,7 @@ export class CustomersService {
         bookingId: params.bookingId,
         paymentRecordId: params.downPaymentRecord.id,
         depositoryBank: params.paymentReference ? params.paymentReference.trim() : 'Prime View Official Accounts',
-        transactionRef: params.paperInstallmentRef?.trim() || `DP-${params.bookingId.slice(-6).toUpperCase()}`,
+        transactionRef: params.paperInstallmentRef?.trim() || '',
         paymentDate: params.now,
         amount: downPaymentAmount,
         paymentKind: PaymentKind.regular,
@@ -445,7 +464,7 @@ export class CustomersService {
           feeType: 'plot_downpayment',
           onAccountOf: 'Down Payment',
           paymentCategory: 'Down Payment',
-          paymentMode: params.paymentReference || 'Direct Down Payment',
+          paymentMode: params.paymentReference || 'Not provided',
           transactionReference: params.paperInstallmentRef || null,
           depositDate: params.now.toISOString().split('T')[0],
           receiptDate: params.now.toISOString().split('T')[0],
@@ -491,6 +510,169 @@ export class CustomersService {
     return createdReceipt;
   }
 
+  /**
+   * Helper: Generate an official Full Settlement Receipt atomically bound to the one-time PaymentRecord.
+   * Reuses the existing secure receipt numbering, canonical hashing, HMAC, QR verification, and allocation schema.
+   * Concurrency-safe: acquires explicit row lock on PaymentRecord, protects revision numbering, and respects replacesReceiptId.
+   */
+  private async createFullSettlementReceipt(
+    tx: Prisma.TransactionClient,
+    params: {
+      bookingId: string;
+      customerId: string;
+      customer: { id: string; fullName: string; membershipNo?: string | null; cnic?: string | null };
+      plot: { id: string; plotNumber: string; blockId: string; size?: string; category?: string };
+      oneTimeRecord: { id: string; amount: any; paidAmount: any };
+      paymentReference?: string | null;
+      session: any;
+      now: Date;
+    },
+  ) {
+    const fullSettlementAmount = Number(params.oneTimeRecord.paidAmount || params.oneTimeRecord.amount || 0);
+    // Do not fabricate a receipt for a zero or unpaid settlement
+    if (fullSettlementAmount <= 0) {
+      return null;
+    }
+
+    // 1. Concurrency Hardening: Acquire explicit PostgreSQL row lock on the target PaymentRecord
+    await tx.$queryRaw`SELECT 1 FROM "PaymentRecord" WHERE id = ${params.oneTimeRecord.id} FOR UPDATE;`;
+
+    // 2. Prevent duplicate receipt creation: return existing active receipt if one already exists
+    const activeReceipt = await tx.receiptSubmission.findFirst({
+      where: {
+        paymentRecordId: params.oneTimeRecord.id,
+        status: { in: [ReceiptStatus.verified, ReceiptStatus.pending] },
+      },
+    });
+    if (activeReceipt) {
+      return activeReceipt;
+    }
+
+    // 3. Check for prior cancelled/rejected receipts to safely determine revision ID and replacement linkage
+    const priorReceipts = await tx.receiptSubmission.findMany({
+      where: {
+        paymentRecordId: params.oneTimeRecord.id,
+      },
+      orderBy: { uploadedAt: 'desc' },
+      select: { id: true, status: true, replacedBy: { select: { id: true } } },
+    });
+
+    const baseId = `rcpt-fs-${params.bookingId}`;
+    const receiptId = priorReceipts.length === 0 ? baseId : `${baseId}-r${priorReceipts.length + 1}`;
+
+    const eligiblePredecessor = priorReceipts.find(
+      (p) => (p.status === ReceiptStatus.cancelled || p.status === ReceiptStatus.rejected) && !p.replacedBy,
+    );
+    const replacesReceiptId = eligiblePredecessor ? eligiblePredecessor.id : undefined;
+
+    // 4. Generate collision-resistant official slip number
+    let slipNumber = generateSlipNumber(params.now.getFullYear());
+    let collision = await tx.receiptSubmission.findUnique({ where: { slipNumber } });
+    let attempts = 0;
+    while (collision && attempts < 5) {
+      slipNumber = generateSlipNumber(params.now.getFullYear());
+      collision = await tx.receiptSubmission.findUnique({ where: { slipNumber } });
+      attempts++;
+    }
+
+    const verificationToken = crypto.randomBytes(16).toString('hex');
+    const securityHash = crypto
+      .createHash('sha256')
+      .update(`${slipNumber}:${params.customer.id}:${fullSettlementAmount}`)
+      .digest('hex')
+      .substring(0, 16);
+
+    const appUrl = (process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || 'https://primeview.pk').replace(/\/$/, '');
+    const qrTarget = `${appUrl}/verify/${slipNumber}`;
+
+    const issuedByAdminId = params.session.adminId || params.session.username || 'admin';
+    const issuedByName = params.session.fullName || params.session.username || 'Operations Officer';
+
+    const cleanCnic = (params.customer.cnic || '').replace(/\D/g, '');
+    const cnicLast4 = cleanCnic.length >= 4 ? cleanCnic.slice(-4) : cleanCnic;
+
+    const canonicalString = buildReceiptCanonicalString({
+      receiptId,
+      slipNumber,
+      memberId: params.customer.id,
+      memberName: params.customer.fullName.trim(),
+      membershipNumber: params.customer.membershipNo?.trim() || '<NULL>',
+      amount: fullSettlementAmount,
+      paymentDate: params.now,
+      plotId: params.plot.id,
+      plotNumber: params.plot.plotNumber,
+      paymentRecordId: params.oneTimeRecord.id,
+      issuedByAdminId,
+      issuedByName,
+      issuedAt: params.now,
+    });
+
+    const hmacSecret = process.env.RECEIPT_HMAC_SECRET_V1?.trim() || 'primeview_default_secret_hmac_v1';
+    const integrityHash = computeReceiptHmac(canonicalString, hmacSecret);
+
+    const createdReceipt = await tx.receiptSubmission.create({
+      data: {
+        id: receiptId,
+        customerId: params.customer.id,
+        bookingId: params.bookingId,
+        paymentRecordId: params.oneTimeRecord.id,
+        depositoryBank: params.paymentReference ? params.paymentReference.trim() : 'Prime View Official Accounts',
+        transactionRef: params.paymentReference ? params.paymentReference.trim() : `TXN-FS-${params.bookingId.slice(-6).toUpperCase()}`,
+        paymentDate: params.now,
+        amount: fullSettlementAmount,
+        paymentKind: PaymentKind.regular,
+        previewData: {
+          paymentType: 'one_time',
+          feeType: 'plot_one_time',
+          onAccountOf: 'Full Settlement',
+          paymentCategory: 'Full settlement',
+          paymentMode: params.paymentReference || 'Not provided',
+          transactionReference: params.paymentReference || null,
+          depositDate: params.now.toISOString().split('T')[0],
+          receiptDate: params.now.toISOString().split('T')[0],
+          plotNumber: params.plot.plotNumber,
+          blockName: params.plot.blockId,
+          plotSize: params.plot.size,
+          plotCategory: params.plot.category || 'Residential',
+        },
+        receiptFileUrl: `/documents/payment-receipt-${params.bookingId}.pdf`,
+        status: ReceiptStatus.verified,
+        verifiedByAdminId: issuedByAdminId,
+        verifiedAt: params.now,
+        slipNumber,
+        slipNumberFormatVersion: 1,
+        securityHash,
+        verificationToken,
+        qrTarget,
+        integrityHash,
+        hashKeyVersion: 1,
+        memberNameSnapshot: params.customer.fullName.trim(),
+        membershipNumberSnapshot: params.customer.membershipNo?.trim() || null,
+        cnicLast4Snapshot: cnicLast4,
+        plotNumberSnapshot: params.plot.plotNumber,
+        blockNameSnapshot: params.plot.blockId,
+        amountSnapshot: fullSettlementAmount,
+        paymentDateSnapshot: params.now,
+        paymentRecordIdSnapshot: params.oneTimeRecord.id,
+        issuedByNameSnapshot: issuedByName,
+        issuedAtSnapshot: params.now,
+        ...(replacesReceiptId ? { replacesReceiptId } : {}),
+      },
+    });
+
+    await tx.paymentAllocation.create({
+      data: {
+        id: `alloc-fs-${params.bookingId}`,
+        receiptId: createdReceipt.id,
+        paymentRecordId: params.oneTimeRecord.id,
+        amountApplied: fullSettlementAmount,
+        allocationType: 'full',
+      },
+    });
+
+    return createdReceipt;
+  }
+
   async findAll(session: any, query: { page: number, pageSize: number, search?: string, status?: string }) {
     const andConditions: any[] = [];
     if (session.role !== 'super_admin') {
@@ -509,6 +691,24 @@ export class CustomersService {
       switch (query.status.toLowerCase()) {
         case 'needs_registration':
           andConditions.push({ registrationStatus: 'minimal' });
+          break;
+        case 'set_plan':
+        case 'set_payment_plan':
+          andConditions.push({
+            registrationStatus: 'complete',
+            bookings: {
+              some: {
+                status: { in: ['active', 'completed'] },
+                plot: {
+                  status: { in: ['booked', 'reserved'] },
+                  ...(session.role !== 'super_admin' ? {
+                    blockId: { in: session.assignedBlocks || [] },
+                  } : {}),
+                },
+                payments: { none: {} },
+              },
+            },
+          });
           break;
         case 'active':
           andConditions.push({
@@ -552,7 +752,11 @@ export class CustomersService {
     const skip = (page - 1) * pageSize;
 
     return this.prisma.withScopedSession(session, async (tx) => {
-      const [total, customers] = await Promise.all([
+      const blockFilter = session.role !== 'super_admin' ? {
+        plot: { blockId: { in: session.assignedBlocks || [] } },
+      } : {};
+
+      const [total, customers, needsRegistrationCount, setPlanCount] = await Promise.all([
         tx.customer.count({ where: whereClause }),
         tx.customer.findMany({
           where: whereClause,
@@ -627,6 +831,25 @@ export class CustomersService {
           },
           orderBy: { createdDate: 'desc' },
         }),
+        tx.customer.count({
+          where: {
+            registrationStatus: 'minimal',
+            ...(session.role !== 'super_admin' ? {
+              bookings: { some: blockFilter },
+            } : {}),
+          },
+        }),
+        tx.booking.count({
+          where: {
+            customer: { registrationStatus: 'complete' },
+            status: { in: ['active', 'completed'] },
+            plot: {
+              status: { in: ['booked', 'reserved'] },
+              ...blockFilter,
+            },
+            payments: { none: {} },
+          },
+        }),
       ]);
 
       if (total === 0 || customers.length === 0) {
@@ -635,6 +858,10 @@ export class CustomersService {
           total,
           page,
           pageSize,
+          counts: {
+            needsRegistration: needsRegistrationCount,
+            setPlan: setPlanCount,
+          },
         };
       }
 
@@ -852,7 +1079,11 @@ export class CustomersService {
         customers: formattedCustomers,
         total,
         page,
-        pageSize
+        pageSize,
+        counts: {
+          needsRegistration: needsRegistrationCount,
+          setPlan: setPlanCount,
+        },
       };
     });
   }
@@ -1481,6 +1712,9 @@ export class CustomersService {
     const bookingId = `book-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // 0. Concurrency Hardening: Acquire explicit pessimistic PostgreSQL row lock on target Plot
+      await tx.$queryRaw`SELECT 1 FROM "Plot" WHERE id = ${dto.plotId} FOR UPDATE;`;
+
       // 1. Resolve Customer (Explicit customerId / matchedCustomerId -> CNIC match -> Create minimal if new. Name match is NEVER auto-attached!)
       const targetCustomerId = dto.customerId || dto.matchedCustomerId;
       const trimmedName = dto.customerName.trim();
@@ -1586,6 +1820,16 @@ export class CustomersService {
         plot.price = effectivePrice as any;
       }
 
+      const pendingBookingReq = await tx.bookingRequest.findFirst({
+        where: { plotId: plot.id, status: 'pending' },
+      });
+      if (pendingBookingReq || plot.lockReason === 'booking_request_pending') {
+        throw new ConflictException({
+          error: 'BOOKING_REQUEST_PENDING',
+          message: 'A booking request is currently pending for this plot.',
+        });
+      }
+
       const newBooking = await tx.booking.create({
         data: {
           id: bookingId,
@@ -1596,9 +1840,28 @@ export class CustomersService {
           registrationStatus: customer.registrationStatus || 'minimal',
           bookingDate: now,
           paymentReference: dto.paymentReference ? dto.paymentReference.trim() : null,
+          paymentMethod: dto.paymentMethod ? dto.paymentMethod.trim() : null,
+          initialPaymentType: dto.initialPaymentType ? dto.initialPaymentType.trim() : null,
+          receiptFileUrl: dto.receiptFileUrl ? dto.receiptFileUrl.trim() : dto.receiptStorageKey ? dto.receiptStorageKey.trim() : null,
           createdByAdminId: session.adminId || session.username,
         },
       });
+
+      if (dto.receiptStorageKey || dto.receiptFileUrl) {
+        const fileKey = (dto.receiptStorageKey || dto.receiptFileUrl)!.trim();
+        await tx.customerDocument.create({
+          data: {
+            customerId: customer.id,
+            bookingId: newBooking.id,
+            type: DocumentType.other,
+            label: 'Quick Booking Payment Receipt',
+            fileName: `Quick_Booking_Receipt_${plot.plotNumber}.jpg`,
+            fileUrl: fileKey,
+            fileSizeKb: 512,
+            uploadedById: session.adminId || session.username,
+          },
+        });
+      }
 
       // 3. Flip Plot to booked & clear locks (Do not allot, do not mark plot price paid, do not call maybeAllotIfFullyPaid)
       const targetPlotStatus = PlotStatus.booked;
@@ -1722,8 +1985,8 @@ export class CustomersService {
   async completeMemberRegistration(id: string, dto: CompleteRegistrationDto, session: any) {
     const isSuper = session.role === 'super_admin';
     const hasCustomerBox = isSuper || Boolean(
-      session.permissions?.can_create_customer &&
-      session.permissions?.can_view_customers
+      session.permissions?.can_create_customer ||
+      (session.permissions?.can_book && session.permissions?.can_view_customers)
     );
     if (!hasCustomerBox) {
       throw new ForbiddenException({
@@ -2479,14 +2742,30 @@ export class CustomersService {
           customer: effectiveCustomer,
           plot,
           downPaymentRecord,
-          paymentReference: dto.paperInstallmentRef || 'Direct Down Payment',
+          paymentReference: dto.paperInstallmentRef?.trim() || null,
           paperInstallmentRef: dto.paperInstallmentRef,
           session,
           now,
         });
       }
 
-      return { customer: effectiveCustomer, booking: updatedBooking, paymentRecords, documents: [agreementDoc, scheduleDoc], downPaymentReceipt };
+      // Generate official Full Settlement receipt if plot was paid in full
+      let fullSettlementReceipt: any = null;
+      const oneTimeRecord = paymentRecords.find((b: any) => b.feeType === FeeType.plot_one_time);
+      if (oneTimeRecord && Number(oneTimeRecord.paidAmount) > 0) {
+        fullSettlementReceipt = await this.createFullSettlementReceipt(tx, {
+          bookingId: booking.id,
+          customerId: effectiveCustomer.id,
+          customer: effectiveCustomer,
+          plot,
+          oneTimeRecord,
+          paymentReference: dto.paperInstallmentRef?.trim() || null,
+          session,
+          now,
+        });
+      }
+
+      return { customer: effectiveCustomer, booking: updatedBooking, paymentRecords, documents: [agreementDoc, scheduleDoc], downPaymentReceipt, fullSettlementReceipt };
     });
 
     await this.realtime.broadcast('customers', 'CUSTOMER_UPDATED', {
@@ -2503,7 +2782,7 @@ export class CustomersService {
       customer: result.customer,
       booking: result.booking,
       plot: { ...plot, price: effectivePrice },
-      receipt: result.downPaymentReceipt,
+      receipt: result.fullSettlementReceipt || result.downPaymentReceipt,
       credentials: {
         username: targetMembershipNo,
         password: initialPassword,
@@ -2519,8 +2798,8 @@ export class CustomersService {
   async createCustomerWithBooking(dto: CreateCustomerWithBookingDto, session: any) {
     const isSuper = session.role === 'super_admin';
     const hasCustomerBox = isSuper || Boolean(
-      session.permissions?.can_create_customer &&
-      session.permissions?.can_view_customers
+      session.permissions?.can_create_customer ||
+      (session.permissions?.can_book && session.permissions?.can_view_customers)
     );
     if (!hasCustomerBox) {
       throw new ForbiddenException({
@@ -2598,6 +2877,12 @@ export class CustomersService {
         installmentPlan: dto.installmentPlan,
         plotPrice: dto.plotPrice,
         applicantPhotoUrl: dto.applicantPhotoUrl,
+        nokName: dto.nokName,
+        nokCnic: dto.nokCnic,
+        fatherOrHusbandName: dto.fatherOrHusbandName,
+        mailingAddress: dto.mailingAddress,
+        phone: dto.phone,
+        email: dto.email,
       }, session);
     }
 
@@ -2810,8 +3095,24 @@ export class CustomersService {
           customer,
           plot,
           downPaymentRecord,
-          paymentReference: dto.paperInstallmentRef || 'Direct Down Payment',
+          paymentReference: dto.paperInstallmentRef?.trim() || null,
           paperInstallmentRef: dto.paperInstallmentRef,
+          session,
+          now,
+        });
+      }
+
+      // Generate official Full Settlement receipt if plot was paid in full
+      let fullSettlementReceipt: any = null;
+      const oneTimeRecord = paymentRecords.find((b) => b.feeType === FeeType.plot_one_time);
+      if (oneTimeRecord && Number(oneTimeRecord.paidAmount) > 0) {
+        fullSettlementReceipt = await this.createFullSettlementReceipt(tx, {
+          bookingId,
+          customerId: customer.id,
+          customer,
+          plot,
+          oneTimeRecord,
+          paymentReference: dto.paperInstallmentRef?.trim() || null,
           session,
           now,
         });
@@ -2921,6 +3222,7 @@ export class CustomersService {
         documents: [confDoc, agrDoc, rcptDoc, schDoc],
         payments: paymentRecords,
         downPaymentReceipt,
+        fullSettlementReceipt,
       };
     });
 
@@ -2943,7 +3245,7 @@ export class CustomersService {
       customer: result.customer,
       booking: result.booking,
       plot: result.plot,
-      receipt: result.downPaymentReceipt,
+      receipt: result.fullSettlementReceipt || result.downPaymentReceipt,
       credentials: {
         username: targetMembershipNo,
         password: initialPassword,
@@ -3030,11 +3332,52 @@ export class CustomersService {
       });
     }
 
+    let cleanNok: string | undefined = undefined;
+    if (dto.nokCnic) {
+      cleanNok = dto.nokCnic.replace(/\D/g, '');
+      if (cleanNok.length !== 13) {
+        throw new BadRequestException({
+          error: 'INVALID_CNIC',
+          message: 'Nominee CNIC must be exactly 13 digits.',
+        });
+      }
+    }
+
     const now = new Date();
     const bookingId = `book-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
     const pType = dto.paymentType === 'one_time' ? PaymentType.one_time : PaymentType.installment;
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // Update customer profile details if provided
+      const customerUpdateData: any = {};
+      if (dto.fatherOrHusbandName?.trim()) {
+        customerUpdateData.fatherOrHusbandName = dto.fatherOrHusbandName.trim();
+      }
+      if (dto.mailingAddress?.trim()) {
+        customerUpdateData.mailingAddress = dto.mailingAddress.trim();
+      }
+      if (dto.city?.trim()) {
+        customerUpdateData.city = dto.city.trim();
+      }
+      if (dto.phone?.trim()) {
+        customerUpdateData.phone = dto.phone.trim();
+      }
+      if (dto.email?.trim()) {
+        customerUpdateData.email = dto.email.trim();
+      }
+      if (dto.nokName?.trim()) {
+        customerUpdateData.nokName = dto.nokName.trim();
+      }
+      if (cleanNok) {
+        customerUpdateData.nokCnic = cleanNok;
+      }
+      if (Object.keys(customerUpdateData).length > 0) {
+        await tx.customer.update({
+          where: { id: customer.id },
+          data: customerUpdateData,
+        });
+      }
+
       // 0. Save that number onto the plot in the same save, before the schedule is built
       if (effectivePrice !== Number(plot.price)) {
         const existingPlotBills = await tx.paymentRecord.findMany({
@@ -3165,8 +3508,24 @@ export class CustomersService {
           customer,
           plot,
           downPaymentRecord,
-          paymentReference: dto.paperInstallmentRef || 'Direct Down Payment',
+          paymentReference: dto.paperInstallmentRef?.trim() || null,
           paperInstallmentRef: dto.paperInstallmentRef,
+          session,
+          now,
+        });
+      }
+
+      // Generate official Full Settlement receipt if plot was paid in full
+      let fullSettlementReceipt: any = null;
+      const oneTimeRecord = paymentRecords.find((b) => b.feeType === FeeType.plot_one_time);
+      if (oneTimeRecord && Number(oneTimeRecord.paidAmount) > 0) {
+        fullSettlementReceipt = await this.createFullSettlementReceipt(tx, {
+          bookingId,
+          customerId: customer.id,
+          customer,
+          plot,
+          oneTimeRecord,
+          paymentReference: dto.paperInstallmentRef?.trim() || null,
           session,
           now,
         });
@@ -3242,7 +3601,7 @@ export class CustomersService {
         },
       });
 
-      return { booking, plot: updatedPlot, documents: docsToCreate, payments: paymentRecords, downPaymentReceipt };
+      return { booking, plot: updatedPlot, documents: docsToCreate, payments: paymentRecords, downPaymentReceipt, fullSettlementReceipt };
     });
 
     await this.realtime.broadcast(`block:${plot.blockId}`, 'PLOT_BOOKED', {
@@ -3263,7 +3622,7 @@ export class CustomersService {
       ok: true,
       booking: result.booking,
       plot: result.plot,
-      receipt: result.downPaymentReceipt,
+      receipt: result.fullSettlementReceipt || result.downPaymentReceipt,
     };
   }
 
@@ -3584,6 +3943,100 @@ export class CustomersService {
         data: { accountStatus: newStatus },
       });
 
+      const changedPlots: any[] = [];
+
+      if (dto.action === 'suspend') {
+        // Identify ONLY plots genuinely booked or allotted to this specific member
+        const eligiblePlots = await tx.plot.findMany({
+          where: {
+            OR: [
+              { currentOwnerId: customer.id, status: { in: [PlotStatus.booked, PlotStatus.allotted] } },
+              {
+                bookings: {
+                  some: {
+                    customerId: customer.id,
+                    status: 'active',
+                  },
+                },
+                status: { in: [PlotStatus.booked, PlotStatus.allotted] },
+              },
+            ],
+          },
+        });
+
+        for (const p of eligiblePlots) {
+          const priorStatus = p.status;
+          await tx.plot.update({
+            where: { id: p.id },
+            data: {
+              status: PlotStatus.disputed,
+              preDisputeStatus: priorStatus,
+              disputeCustomerId: customer.id,
+            },
+          });
+
+          await tx.plotStatusHistory.create({
+            data: {
+              plotId: p.id,
+              fromStatus: priorStatus,
+              toStatus: PlotStatus.disputed,
+              changedBy: session.adminId || session.username,
+              reason: dto.reason || `Customer account suspended (${customer.fullName})`,
+              source: 'customer_suspension',
+            },
+          });
+
+          changedPlots.push({
+            plotId: p.id,
+            blockId: p.blockId,
+            plotNumber: p.plotNumber,
+            status: PlotStatus.disputed,
+            preDisputeStatus: priorStatus,
+            action: 'disputed',
+          });
+        }
+      } else {
+        // Reactivate: find ONLY plots that were marked Disputed because of this member's suspension
+        const disputedPlots = await tx.plot.findMany({
+          where: {
+            status: PlotStatus.disputed,
+            disputeCustomerId: customer.id,
+            preDisputeStatus: { not: null },
+          },
+        });
+
+        for (const p of disputedPlots) {
+          const targetStatus = p.preDisputeStatus!;
+          await tx.plot.update({
+            where: { id: p.id },
+            data: {
+              status: targetStatus,
+              preDisputeStatus: null,
+              disputeCustomerId: null,
+            },
+          });
+
+          await tx.plotStatusHistory.create({
+            data: {
+              plotId: p.id,
+              fromStatus: PlotStatus.disputed,
+              toStatus: targetStatus,
+              changedBy: session.adminId || session.username,
+              reason: dto.reason || `Customer account reinstated (${customer.fullName})`,
+              source: 'customer_reactivation',
+            },
+          });
+
+          changedPlots.push({
+            plotId: p.id,
+            blockId: p.blockId,
+            plotNumber: p.plotNumber,
+            status: targetStatus,
+            action: 'restored',
+          });
+        }
+      }
+
       await tx.auditEntry.create({
         data: {
           actorId: session.adminId || session.username,
@@ -3592,13 +4045,39 @@ export class CustomersService {
           action: dto.action === 'suspend' ? 'CUSTOMER_SUSPENDED' : 'CUSTOMER_REINSTATED',
           entityType: 'customer',
           entityId: customer.id,
-          details: `Account for ${customer.fullName} (${customer.membershipNo || customer.id}) set to '${newStatus}' by ${session.fullName || session.username}. Reason: ${dto.reason || 'None specified'}`,
-          newValue: { accountStatus: newStatus, reason: dto.reason || null },
+          details: `Account for ${customer.fullName} (${customer.membershipNo || customer.id}) set to '${newStatus}' by ${session.fullName || session.username}. Reason: ${dto.reason || 'None specified'}. Affected plots: ${changedPlots.length}`,
+          newValue: {
+            accountStatus: newStatus,
+            reason: dto.reason || null,
+            affectedPlots: changedPlots.map((cp) => ({ plotId: cp.plotId, plotNumber: cp.plotNumber, status: cp.status })),
+          },
         },
       });
 
-      return updated;
+      return { updated, changedPlots };
     });
+
+    // Realtime broadcast for affected plots
+    for (const cp of result.changedPlots) {
+      if (cp.action === 'disputed') {
+        void this.realtime.broadcast(`block:${cp.blockId}`, 'PLOT_DISPUTED', {
+          plotId: cp.plotId,
+          blockId: cp.blockId,
+          plotNumber: cp.plotNumber,
+          status: 'disputed',
+          disputeReason: dto.reason || 'Customer account suspended',
+          changedBy: session.fullName || session.username,
+        });
+      } else {
+        void this.realtime.broadcast(`block:${cp.blockId}`, 'PLOT_STATUS_UPDATED', {
+          plotId: cp.plotId,
+          blockId: cp.blockId,
+          plotNumber: cp.plotNumber,
+          status: cp.status,
+          changedBy: session.fullName || session.username,
+        });
+      }
+    }
 
     await this.realtime.broadcast('customers', 'CUSTOMER_UPDATED', {
       customerId: customer.id,
@@ -3607,7 +4086,8 @@ export class CustomersService {
 
     return {
       ok: true,
-      customer: result,
+      customer: result.updated,
+      affectedPlotsCount: result.changedPlots.length,
       message: `Customer account successfully ${dto.action === 'suspend' ? 'suspended' : 'reactivated'}.`,
     };
   }
@@ -4064,8 +4544,17 @@ export class CustomersService {
 
   private assertAdminCustomerAccess(session: any, { superOnly = false } = {}) {
     const isSuper = session.role === 'super_admin';
+    if (superOnly) {
+      if (!isSuper) {
+        throw new ForbiddenException({
+          error: 'FORBIDDEN',
+          message: 'This operation is strictly restricted to Super Administrators.',
+        });
+      }
+      return;
+    }
     const hasCustomerBox = isSuper || Boolean(
-      session.permissions?.can_create_customer &&
+      session.permissions?.can_create_customer ||
       session.permissions?.can_view_customers
     );
     if (!hasCustomerBox) {
@@ -4591,6 +5080,9 @@ export class CustomersService {
 
       // 4. Create bills - ZERO statutory fees
       const paymentRecords: any[] = [];
+      let downPaymentReceipt: any = null;
+      let fullSettlementReceipt: any = null;
+
       if (pType === PaymentType.one_time) {
         const fullPay = await tx.paymentRecord.create({
           data: {
@@ -4604,6 +5096,28 @@ export class CustomersService {
           },
         });
         paymentRecords.push(fullPay);
+
+        fullSettlementReceipt = await this.createFullSettlementReceipt(tx, {
+          bookingId: booking.id,
+          customerId: customer.id,
+          customer: {
+            id: customer.id,
+            fullName: customer.fullName,
+            membershipNo: customer.membershipNo,
+            cnic: customer.cnic,
+          },
+          plot: {
+            id: plot.id,
+            plotNumber: plot.plotNumber,
+            blockId: plot.blockId,
+            size: plot.size,
+            category: plot.category,
+          },
+          oneTimeRecord: fullPay,
+          paymentReference: dto.paperInstallmentRef?.trim() || booking.paperInstallmentRef || null,
+          session,
+          now,
+        });
       } else {
         const existingPaidDown = (booking.payments || []).find(
           (p: any) => p.feeType === 'plot_downpayment' && (Number(p.paidAmount) > 0 || p.status === 'paid'),
@@ -4630,6 +5144,32 @@ export class CustomersService {
         if (billsToCreate.length > 0) {
           await tx.paymentRecord.createMany({ data: billsToCreate });
           paymentRecords.push(...billsToCreate);
+        }
+
+        const downPaymentRecord = paymentRecords.find((b: any) => b.feeType === FeeType.plot_downpayment);
+        if (downPaymentRecord && Number(downPaymentRecord.paidAmount) > 0) {
+          downPaymentReceipt = await this.createDownPaymentReceipt(tx, {
+            bookingId: booking.id,
+            customerId: customer.id,
+            customer: {
+              id: customer.id,
+              fullName: customer.fullName,
+              membershipNo: customer.membershipNo,
+              cnic: customer.cnic,
+            },
+            plot: {
+              id: plot.id,
+              plotNumber: plot.plotNumber,
+              blockId: plot.blockId,
+              size: plot.size,
+              category: plot.category,
+            },
+            downPaymentRecord,
+            paymentReference: dto.paperInstallmentRef?.trim() || booking.paperInstallmentRef || null,
+            paperInstallmentRef: dto.paperInstallmentRef?.trim() || booking.paperInstallmentRef || null,
+            session,
+            now,
+          });
         }
       }
 
@@ -4697,7 +5237,189 @@ export class CustomersService {
         plot: { ...plot, price: effectivePrice, status: targetPlotStatus },
         documents: docsToCreate,
         payments: paymentRecords,
+        receipt: fullSettlementReceipt || downPaymentReceipt,
       };
+    });
+  }
+
+  /**
+   * Explicit, authorized recovery operation for missing official receipts.
+   * Generates the missing receipt strictly from an existing paid PaymentRecord
+   * without creating duplicate payments or modifying financial balances.
+   */
+  async recoverBookingReceipt(
+    customerId: string,
+    bookingId: string,
+    session: any,
+  ) {
+    if (session.role === 'customer') {
+      throw new ForbiddenException('Only authorized administrators can initiate receipt recovery.');
+    }
+
+    const canRecover =
+      session.role === 'super_admin' ||
+      Boolean(session.permissions?.can_book || session.permissions?.can_create_customer);
+
+    if (!canRecover) {
+      throw new ForbiddenException({
+        reason: 'PERMISSION_DENIED',
+        message: 'You lack permission to recover receipts.',
+      });
+    }
+
+    return this.prisma.withScopedSession(session, async (tx) => {
+      const customer = await tx.customer.findUnique({
+        where: { id: customerId },
+        include: {
+          bookings: {
+            where: { id: bookingId },
+            include: {
+              plot: true,
+              payments: {
+                include: {
+                  allocations: {
+                    include: { receipt: true },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (!customer) {
+        throw new NotFoundException('Customer not found');
+      }
+
+      const booking = customer.bookings?.[0];
+      if (!booking) {
+        throw new NotFoundException('Booking not found');
+      }
+
+      if (session.role !== 'super_admin' && session.assignedBlocks && booking.plot) {
+        if (!session.assignedBlocks.includes(booking.plot.blockId)) {
+          throw new ForbiddenException({
+            reason: 'OUT_OF_SCOPE',
+            message: 'You do not have access to this block for receipt recovery',
+          });
+        }
+      }
+
+      const now = new Date();
+
+      // Check for full payment record first
+      const oneTimeRecord = booking.payments?.find(
+        (p) => p.feeType === FeeType.plot_one_time && (p.status === 'paid' || Number(p.paidAmount) > 0),
+      );
+
+      if (oneTimeRecord) {
+        const existingReceipt = oneTimeRecord.allocations?.find((a: any) => Boolean(a.receipt))?.receipt;
+        if (existingReceipt) {
+          return { ok: true, receipt: existingReceipt, recovered: false };
+        }
+
+        const fsReceipt = await this.createFullSettlementReceipt(tx, {
+          bookingId: booking.id,
+          customerId: customer.id,
+          customer: {
+            id: customer.id,
+            fullName: customer.fullName,
+            membershipNo: customer.membershipNo,
+            cnic: customer.cnic,
+          },
+          plot: {
+            id: booking.plot.id,
+            plotNumber: booking.plot.plotNumber,
+            blockId: booking.plot.blockId,
+            size: booking.plot.size,
+            category: booking.plot.category,
+          },
+          oneTimeRecord,
+          paymentReference: booking.paperInstallmentRef || null,
+          session,
+          now,
+        });
+
+        await tx.auditEntry.create({
+          data: {
+            actorId: session.adminId || session.username,
+            actorName: session.fullName || session.username,
+            actorRole: session.role,
+            action: 'RECEIPT_RECOVERED',
+            entityType: 'receipt',
+            entityId: fsReceipt.id,
+            details: `Official Full Settlement Receipt ${fsReceipt.slipNumber} recovered for Plot ${booking.plot.plotNumber} (Customer: ${customer.fullName})`,
+            newValue: {
+              bookingId: booking.id,
+              plotId: booking.plot.id,
+              slipNumber: fsReceipt.slipNumber,
+              receiptCategory: 'full_settlement',
+            },
+          },
+        });
+
+        return { ok: true, receipt: fsReceipt, recovered: true };
+      }
+
+      // Check for down payment record
+      const downPaymentRecord = booking.payments?.find(
+        (p) => p.feeType === FeeType.plot_downpayment && (p.status === 'paid' || Number(p.paidAmount) > 0),
+      );
+
+      if (downPaymentRecord) {
+        const existingReceipt = downPaymentRecord.allocations?.find((a: any) => Boolean(a.receipt))?.receipt;
+        if (existingReceipt) {
+          return { ok: true, receipt: existingReceipt, recovered: false };
+        }
+
+        const dpReceipt = await this.createDownPaymentReceipt(tx, {
+          bookingId: booking.id,
+          customerId: customer.id,
+          customer: {
+            id: customer.id,
+            fullName: customer.fullName,
+            membershipNo: customer.membershipNo,
+            cnic: customer.cnic,
+          },
+          plot: {
+            id: booking.plot.id,
+            plotNumber: booking.plot.plotNumber,
+            blockId: booking.plot.blockId,
+            size: booking.plot.size,
+            category: booking.plot.category,
+          },
+          downPaymentRecord,
+          paymentReference: booking.paperInstallmentRef || null,
+          paperInstallmentRef: booking.paperInstallmentRef || null,
+          session,
+          now,
+        });
+
+        await tx.auditEntry.create({
+          data: {
+            actorId: session.adminId || session.username,
+            actorName: session.fullName || session.username,
+            actorRole: session.role,
+            action: 'RECEIPT_RECOVERED',
+            entityType: 'receipt',
+            entityId: dpReceipt.id,
+            details: `Official Down Payment Receipt ${dpReceipt.slipNumber} recovered for Plot ${booking.plot.plotNumber} (Customer: ${customer.fullName})`,
+            newValue: {
+              bookingId: booking.id,
+              plotId: booking.plot.id,
+              slipNumber: dpReceipt.slipNumber,
+              receiptCategory: 'downpayment',
+            },
+          },
+        });
+
+        return { ok: true, receipt: dpReceipt, recovered: true };
+      }
+
+      throw new BadRequestException({
+        reason: 'NO_PAID_RECORD_FOR_RECEIPT',
+        message: 'No paid down payment or full settlement payment record found for this booking to generate a receipt from.',
+      });
     });
   }
 }

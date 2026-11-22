@@ -4,6 +4,9 @@ export class CreateSubAdminDto {
   @IsString()
   fullName: string;
 
+  @IsString()
+  designation: string;
+
   @IsEmail()
   email: string;
 

@@ -36,4 +36,32 @@ export class AddBookingDto {
   @IsString()
   @IsOptional()
   applicantPhotoUrl?: string;
+
+  @IsString()
+  @IsOptional()
+  nokName?: string;
+
+  @IsString()
+  @IsOptional()
+  nokCnic?: string;
+
+  @IsString()
+  @IsOptional()
+  fatherOrHusbandName?: string;
+
+  @IsString()
+  @IsOptional()
+  mailingAddress?: string;
+
+  @IsString()
+  @IsOptional()
+  city?: string;
+
+  @IsString()
+  @IsOptional()
+  phone?: string;
+
+  @IsString()
+  @IsOptional()
+  email?: string;
 }

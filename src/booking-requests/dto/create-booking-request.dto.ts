@@ -26,8 +26,24 @@ export class CreateBookingRequestDto {
   email?: string;
 
   @IsString()
-  @IsNotEmpty()
-  paymentReference: string;
+  @IsOptional()
+  paymentReference?: string;
+
+  @IsString()
+  @IsOptional()
+  paymentMethod?: string;
+
+  @IsString()
+  @IsOptional()
+  initialPaymentType?: string;
+
+  @IsString()
+  @IsOptional()
+  receiptFileUrl?: string;
+
+  @IsString()
+  @IsOptional()
+  receiptStorageKey?: string;
 
   @IsNumber()
   @IsPositive()

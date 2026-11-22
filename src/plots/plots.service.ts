@@ -219,6 +219,15 @@ export class PlotsService {
               paymentType: true,
               status: true,
               bookingDate: true,
+              installmentPlan: true,
+              registrationStatus: true,
+              payments: {
+                select: {
+                  id: true,
+                  feeType: true,
+                  status: true,
+                },
+              },
             },
           },
           currentOwner: {
@@ -582,7 +591,10 @@ export class PlotsService {
         throw new NotFoundException({ error: 'PLOT_NOT_FOUND', reason: 'PLOT_NOT_FOUND', message: 'Plot not found' });
       }
 
-      if (plot.lockReason === 'booking_request_pending') {
+      const pendingBookingReq = await tx.bookingRequest.findFirst({
+        where: { plotId, status: 'pending' },
+      });
+      if (plot.lockReason === 'booking_request_pending' || pendingBookingReq) {
         throw new ConflictException({
           error: 'BOOKING_REQUEST_PENDING',
           message: 'Booking request pending for this plot',
@@ -769,7 +781,10 @@ export class PlotsService {
         });
       }
 
-      if (plot.lockReason === 'booking_request_pending') {
+      const pendingBookingReq = await tx.bookingRequest.findFirst({
+        where: { plotId, status: 'pending' },
+      });
+      if (plot.lockReason === 'booking_request_pending' || pendingBookingReq) {
         throw new ConflictException({
           error: 'BOOKING_REQUEST_PENDING',
           message: 'Booking request pending for this plot',
@@ -795,6 +810,18 @@ export class PlotsService {
           error: 'ALREADY_BOOKED',
           message: 'Plot is already booked or allotted',
         });
+      }
+
+      if (dto.reservationId) {
+        const targetRes = await tx.reservation.findUnique({
+          where: { id: dto.reservationId },
+        });
+        if (!targetRes || targetRes.status === ReservationStatus.expired || (targetRes.validUntil && new Date(targetRes.validUntil) <= now)) {
+          throw new BadRequestException({
+            error: 'RESERVATION_EXPIRED',
+            message: 'This reservation has expired and cannot be moved to booked.',
+          });
+        }
       }
 
       if (plot.status === PlotStatus.reserved && !dto.reservationId) {

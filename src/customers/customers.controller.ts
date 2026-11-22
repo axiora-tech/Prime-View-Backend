@@ -265,4 +265,18 @@ export class CustomersController {
   ) {
     return this.customersService.getBookingInstallmentPlan(customerId, bookingId, session);
   }
+
+  /**
+   * POST /customers/:customerId/bookings/:bookingId/receipt/recover
+   * Explicit authorized receipt recovery for missing official receipts.
+   */
+  @Post(':customerId/bookings/:bookingId/receipt/recover')
+  @HttpCode(HttpStatus.OK)
+  async recoverBookingReceipt(
+    @Param('customerId') customerId: string,
+    @Param('bookingId') bookingId: string,
+    @CurrentSession() session: any,
+  ) {
+    return this.customersService.recoverBookingReceipt(customerId, bookingId, session);
+  }
 }

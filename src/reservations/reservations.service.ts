@@ -38,13 +38,72 @@ export class ReservationsService {
     const page = Math.max(1, parseInt(query.page || '1', 10));
     const pageSize = Math.min(Math.max(1, parseInt(query.pageSize || '25', 10)), 100);
     const skip = (page - 1) * pageSize;
+    const now = new Date();
 
     return this.prisma.withScopedSession(session, async (tx) => {
+      // 1. Auto-expire any active reservations whose validUntil <= now
+      const expiredList = await tx.reservation.findMany({
+        where: {
+          status: ReservationStatus.active,
+          validUntil: { lte: now },
+        },
+        select: { id: true, plotId: true, plot: { select: { id: true, status: true, plotNumber: true, blockId: true } } },
+      });
+
+      if (expiredList.length > 0) {
+        await tx.reservation.updateMany({
+          where: {
+            id: { in: expiredList.map((r) => r.id) },
+          },
+          data: {
+            status: ReservationStatus.expired,
+          },
+        });
+
+        // Release plots back to available if no other active reservation exists
+        for (const exp of expiredList) {
+          if (exp.plot && exp.plot.status === PlotStatus.reserved) {
+            const otherActiveCount = await tx.reservation.count({
+              where: {
+                plotId: exp.plotId,
+                status: ReservationStatus.active,
+                validUntil: { gt: now },
+              },
+            });
+            if (otherActiveCount === 0) {
+              await updatePlotStatus(tx, {
+                plotId: exp.plotId,
+                fromStatus: 'reserved',
+                toStatus: 'available',
+                changedBy: 'system_expiry',
+                source: 'expire',
+                plotData: {
+                  lockedBy: null,
+                  lockedAt: null,
+                },
+              });
+            }
+          }
+        }
+      }
+
       const andConditions: any[] = [];
       
       if (query.status && query.status !== 'all') {
         if (query.status === 'history') {
-          andConditions.push({ status: { not: 'active' } });
+          andConditions.push({ status: { in: ['confirmed', 'superseded', 'cancelled'] } });
+        } else if (query.status === 'expired') {
+          andConditions.push({
+            OR: [
+              { status: ReservationStatus.expired },
+              { status: ReservationStatus.active, validUntil: { lte: now } },
+            ],
+          });
+        } else if (query.status === 'active') {
+          andConditions.push({
+            status: ReservationStatus.active,
+            validUntil: { gt: now },
+          });
         } else {
           andConditions.push({ status: query.status });
         }
@@ -132,6 +191,14 @@ export class ReservationsService {
 
   async confirm(id: string, session: any) {
     const reservation = await this.getReservationMeta(id, session);
+    const now = new Date();
+
+    if (reservation.status === ReservationStatus.expired || (reservation.validUntil && new Date(reservation.validUntil) <= now)) {
+      throw new BadRequestException({
+        error: 'RESERVATION_EXPIRED',
+        message: 'This reservation has expired and cannot be moved to booked.',
+      });
+    }
 
     if (reservation.status !== ReservationStatus.active) {
       throw new BadRequestException({

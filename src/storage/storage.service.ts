@@ -392,7 +392,7 @@ export class StorageService {
     }
 
     if (bucket === 'receipts') {
-      const { receipt, booking } = await this.prisma.withScopedSession(session, async (tx) => {
+      const { receipt, booking, directBooking, bookingReq } = await this.prisma.withScopedSession(session, async (tx) => {
         const r = await tx.receiptSubmission.findFirst({
           where: {
             OR: [
@@ -407,10 +407,38 @@ export class StorageService {
               select: { plot: { select: { blockId: true } } },
             })
           : null;
-        return { receipt: r, booking: b };
+
+        // If not found in regular receipt submissions, check Quick Booking or Booking Request receipts
+        let db: any = null;
+        let br: any = null;
+        if (!r) {
+          db = await tx.booking.findFirst({
+            where: {
+              OR: [
+                { receiptFileUrl: cleanKey },
+                { receiptFileUrl: { contains: cleanKey } },
+              ],
+            },
+            select: { id: true, customerId: true, plot: { select: { blockId: true } } },
+          });
+
+          if (!db) {
+            br = await tx.bookingRequest.findFirst({
+              where: {
+                OR: [
+                  { receiptFileUrl: cleanKey },
+                  { receiptFileUrl: { contains: cleanKey } },
+                ],
+              },
+              select: { id: true, requestedByAdminId: true, blockId: true },
+            });
+          }
+        }
+
+        return { receipt: r, booking: b, directBooking: db, bookingReq: br };
       });
 
-      if (!receipt) {
+      if (!receipt && !directBooking && !bookingReq) {
         throw new NotFoundException({
           error: 'RECEIPT_NOT_FOUND',
           message: 'Requested receipt was not found or access is not authorized.',
@@ -418,7 +446,8 @@ export class StorageService {
       }
 
       if (session.role === 'customer') {
-        if (receipt.customerId !== session.customerId) {
+        const allowedCustomerId = receipt?.customerId || directBooking?.customerId;
+        if (!allowedCustomerId || allowedCustomerId !== session.customerId) {
           throw new ForbiddenException({
             error: 'FORBIDDEN',
             message: 'You can only view your own receipts.',
@@ -434,7 +463,8 @@ export class StorageService {
       if (session.role === 'sub_admin') {
         const hasPerm = Boolean(
           session.permissions?.can_verify_receipts ||
-          session.permissions?.can_view_customers
+          session.permissions?.can_view_customers ||
+          session.permissions?.can_book
         );
         if (!hasPerm) {
           throw new ForbiddenException({
@@ -443,8 +473,9 @@ export class StorageService {
           });
         }
 
-        if (Array.isArray(session.assignedBlocks) && session.assignedBlocks.length > 0 && receipt.bookingId) {
-          if (booking?.plot?.blockId && !session.assignedBlocks.includes(booking.plot.blockId)) {
+        if (Array.isArray(session.assignedBlocks) && session.assignedBlocks.length > 0) {
+          const plotBlockId = booking?.plot?.blockId || directBooking?.plot?.blockId || bookingReq?.blockId;
+          if (plotBlockId && !session.assignedBlocks.includes(plotBlockId)) {
             throw new ForbiddenException({
               error: 'FORBIDDEN',
               message: 'Receipt belongs to a plot outside your assigned blocks.',

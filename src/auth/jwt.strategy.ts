@@ -43,6 +43,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         role: admin.role,
         status: admin.status,
         fullName: admin.fullName,
+        designation: admin.designation || (admin.role === 'super_admin' ? 'General Secretary' : ''),
         username: admin.username,
         email: admin.email,
         permissions: (admin.permissions as any) || {},

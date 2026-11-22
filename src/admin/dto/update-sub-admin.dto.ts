@@ -10,6 +10,10 @@ export class UpdateSubAdminDto {
   fullName?: string;
 
   @IsOptional()
+  @IsString()
+  designation?: string;
+
+  @IsOptional()
   @IsIn(['active', 'suspended'])
   status?: 'active' | 'suspended';
 

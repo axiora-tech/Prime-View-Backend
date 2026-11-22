@@ -66,13 +66,22 @@ export class PermissionScopeGuard implements CanActivate {
         }
       }
       // 2. Group 2: Create Customer Account and View Customer Directory
-      else if (['can_create_customer', 'can_view_customers'].includes(requiredPermission)) {
-        const hasBox2 = Boolean(
-          session.permissions?.can_create_customer &&
-          session.permissions?.can_view_customers
+      else if (requiredPermission === 'can_create_customer') {
+        const canCreate = Boolean(
+          session.permissions?.can_create_customer ||
+          (session.permissions?.can_create_customer && session.permissions?.can_view_customers)
         );
-        if (!hasBox2) {
-          throw new ForbiddenException({ reason: 'PERMISSION_DENIED', message: 'You do not have the required permission' });
+        if (!canCreate) {
+          throw new ForbiddenException({ reason: 'PERMISSION_DENIED', message: 'You do not have permission to create customer records or bookings' });
+        }
+      }
+      else if (requiredPermission === 'can_view_customers') {
+        const canView = Boolean(
+          session.permissions?.can_view_customers ||
+          session.permissions?.can_create_customer
+        );
+        if (!canView) {
+          throw new ForbiddenException({ reason: 'PERMISSION_DENIED', message: 'You do not have permission to view the customer directory' });
         }
       }
       // 3. Group 3: View Sales History

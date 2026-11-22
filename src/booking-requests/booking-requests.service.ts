@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { RealtimeService } from '../realtime/realtime.service';
-import { PlotStatus, ReservationStatus, PaymentType, FeeType, PaymentStatus } from '@prisma/client';
+import { PlotStatus, ReservationStatus, PaymentType, FeeType, PaymentStatus, DocumentType } from '@prisma/client';
 import { CreateBookingRequestDto } from './dto/create-booking-request.dto';
 import { RejectBookingRequestDto } from './dto/reject-booking-request.dto';
 import { updatePlotStatus } from '../plots/update-plot-status';
@@ -100,7 +100,10 @@ export class BookingRequestsService {
 
       // Lock checks
       const now = new Date();
-      if (plot.lockReason === 'booking_request_pending') {
+      const existingPendingReq = await tx.bookingRequest.findFirst({
+        where: { plotId: plot.id, status: 'pending' },
+      });
+      if (plot.lockReason === 'booking_request_pending' || existingPendingReq) {
         throw new ConflictException({
           error: 'BOOKING_REQUEST_PENDING',
           message: 'A booking request is already pending for this plot.',
@@ -173,7 +176,10 @@ export class BookingRequestsService {
           phone: cleanPhone,
           cnic: cleanCnic,
           email: dto.email?.trim() || null,
-          paymentReference: dto.paymentReference.trim(),
+          paymentReference: dto.paymentReference ? dto.paymentReference.trim() : null,
+          paymentMethod: dto.paymentMethod ? dto.paymentMethod.trim() : null,
+          initialPaymentType: dto.initialPaymentType ? dto.initialPaymentType.trim() : null,
+          receiptFileUrl: dto.receiptFileUrl ? dto.receiptFileUrl.trim() : dto.receiptStorageKey ? dto.receiptStorageKey.trim() : null,
           price: priceNum,
           matchedCustomerId: dto.matchedCustomerId || null,
           sourceReservationId: sourceResId,
@@ -596,10 +602,28 @@ export class BookingRequestsService {
           bookingDate: now,
           confirmationDate: now,
           createdByAdminId: request.requestedByAdminId, // Credited to sub-admin
-          paperInstallmentRef: request.paymentReference,
-          paymentReference: request.paymentReference,
+          paperInstallmentRef: request.paymentReference || null,
+          paymentReference: request.paymentReference || null,
+          paymentMethod: request.paymentMethod || null,
+          initialPaymentType: request.initialPaymentType || null,
+          receiptFileUrl: request.receiptFileUrl || null,
         },
       });
+
+      if (request.receiptFileUrl) {
+        await tx.customerDocument.create({
+          data: {
+            customerId: customer.id,
+            bookingId: booking.id,
+            type: DocumentType.other,
+            label: 'Quick Booking Payment Receipt',
+            fileName: `Quick_Booking_Receipt_${plot.plotNumber}.jpg`,
+            fileUrl: request.receiptFileUrl.trim(),
+            fileSizeKb: 512,
+            uploadedById: session.adminId || session.username,
+          },
+        });
+      }
 
       // Update Plot status to booked & clear locks
       await updatePlotStatus(tx, {
@@ -745,6 +769,9 @@ export class BookingRequestsService {
           customerEmail: r.email,
           price: Number(r.price),
           paymentReference: r.paymentReference,
+          paymentMethod: r.paymentMethod,
+          initialPaymentType: r.initialPaymentType,
+          receiptFileUrl: r.receiptFileUrl,
           matchedCustomerId: r.matchedCustomerId,
           status: r.status,
           rejectionReason: r.rejectionReason,
@@ -859,6 +886,9 @@ export class BookingRequestsService {
           customerEmail: r.email,
           price: Number(r.price),
           paymentReference: r.paymentReference,
+          paymentMethod: r.paymentMethod,
+          initialPaymentType: r.initialPaymentType,
+          receiptFileUrl: r.receiptFileUrl,
           matchedCustomerId: r.matchedCustomerId,
           status: r.status,
           rejectionReason: r.rejectionReason,

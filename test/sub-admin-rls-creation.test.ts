@@ -64,6 +64,7 @@ describe('Sub-Admin Creation & RLS Policy Enforcement Tests', () => {
                 username: args.data.username,
                 email: args.data.email,
                 fullName: args.data.fullName,
+                designation: args.data.designation,
                 role: args.data.role,
                 status: args.data.status,
                 permissions: args.data.permissions,
@@ -72,6 +73,9 @@ describe('Sub-Admin Creation & RLS Policy Enforcement Tests', () => {
           },
           blockAssignment: {
             createMany: async () => ({ count: 1 }),
+          },
+          block: {
+            findMany: async () => [{ id: 'block-a' }],
           },
           auditEntry: {
             create: async (args: any) => ({ id: 'audit-1', ...args.data }),
@@ -95,6 +99,7 @@ describe('Sub-Admin Creation & RLS Policy Enforcement Tests', () => {
 
   const validDto: CreateSubAdminDto = {
     fullName: 'Test Sub Admin',
+    designation: 'Land Officer',
     email: 'subadmin@primeview.pk',
     username: 'test_subadmin',
     password: 'SecurePassword123!',
@@ -119,8 +124,10 @@ describe('Sub-Admin Creation & RLS Policy Enforcement Tests', () => {
     assert.ok(result);
     assert.strictEqual(result.ok, true);
     assert.strictEqual(result.subAdmin.username, 'test_subadmin');
+    assert.strictEqual(result.subAdmin.designation, 'Land Officer');
     assert.strictEqual(result.subAdmin.role, 'sub_admin');
     assert.strictEqual(mockPrisma.getCapturedInsertData().role, 'sub_admin');
+    assert.strictEqual(mockPrisma.getCapturedInsertData().designation, 'Land Officer');
     assert.strictEqual(mockPrisma.getCapturedSession().role, 'super_admin');
 
     // Confirm RLS policy evaluation passes
@@ -189,20 +196,25 @@ describe('Sub-Admin Creation & RLS Policy Enforcement Tests', () => {
     // Verify that JWT strategy loads adminUser via findUnique without RLS interference
     let findUniqueCalledWith: any = null;
     const mockPrisma = {
-      adminUser: {
-        findUnique: async (args: any) => {
-          findUniqueCalledWith = args;
-          return {
-            id: 'admin-123',
-            username: 'super_admin',
-            email: 'admin@primeview.pk',
-            fullName: 'Super Admin',
-            role: 'super_admin',
-            status: 'active',
-            permissions: { can_book: true },
-            assignments: [{ blockId: 'block-a' }],
-          };
-        },
+      withScopedSession: async (_session: any, callback: (tx: any) => Promise<any>) => {
+        return callback({
+          adminUser: {
+            findUnique: async (args: any) => {
+              findUniqueCalledWith = args;
+              return {
+                id: 'admin-123',
+                username: 'super_admin',
+                email: 'admin@primeview.pk',
+                fullName: 'Super Admin',
+                designation: 'General Secretary',
+                role: 'super_admin',
+                status: 'active',
+                permissions: { can_book: true },
+                assignments: [{ blockId: 'block-a' }],
+              };
+            },
+          },
+        });
       },
     };
 
@@ -234,5 +246,66 @@ describe('Sub-Admin Creation & RLS Policy Enforcement Tests', () => {
 
     // Bare Prisma (empty role) can select for authentication
     assert.strictEqual(evaluateSelectPolicy('', '', 'admin-1'), true);
+  });
+
+  it('7. Designation lifecycle: persistence, update, and informational-only isolation', async () => {
+    let capturedUpdateData: any = null;
+    const mockPrisma = {
+      withScopedSession: async (session: any, callback: (tx: any) => Promise<any>) => {
+        const mockTx = {
+          adminUser: {
+            findUnique: async () => ({
+              id: 'sub-admin-1',
+              username: 'sub_admin',
+              fullName: 'Sub Admin One',
+              designation: 'Accounts Officer',
+              role: 'sub_admin',
+              status: 'active',
+              permissions: { can_book: true },
+              assignments: [{ blockId: 'block-a' }],
+            }),
+            update: async (args: any) => {
+              capturedUpdateData = args.data;
+              return {
+                id: 'sub-admin-1',
+                username: 'sub_admin',
+                email: 'sub@primeview.pk',
+                fullName: 'Sub Admin One',
+                designation: args.data.designation,
+                role: 'sub_admin',
+                status: 'active',
+                permissions: args.data.permissions || { can_book: true },
+                assignments: [{ blockId: 'block-a' }],
+              };
+            },
+          },
+          auditEntry: {
+            create: async () => ({ id: 'audit-2' }),
+          },
+        };
+        return callback(mockTx);
+      },
+    };
+
+    const mockRealtime = { broadcast: async () => {} };
+    const service = new AdminService(mockPrisma as any, mockRealtime as any);
+
+    const superAdminSession = {
+      role: 'super_admin',
+      adminId: 'super-admin-uuid-1',
+      username: 'super_admin',
+      fullName: 'Super Administrator',
+    };
+
+    const updateRes = await service.updateSubAdmin(
+      'sub-admin-1',
+      { designation: 'Senior Accounts Officer' },
+      superAdminSession
+    );
+
+    assert.strictEqual(updateRes.ok, true);
+    assert.strictEqual(updateRes.subAdmin.designation, 'Senior Accounts Officer');
+    assert.strictEqual(capturedUpdateData.designation, 'Senior Accounts Officer');
+    assert.strictEqual(capturedUpdateData.role, undefined, 'Designation update must not alter role');
   });
 });

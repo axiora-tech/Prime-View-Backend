@@ -180,6 +180,7 @@ export class AdminService {
           username: true,
           email: true,
           fullName: true,
+          designation: true,
           role: true,
           status: true,
           permissions: true,
@@ -200,6 +201,7 @@ export class AdminService {
       const perm = (u.permissions && typeof u.permissions === 'object') ? (u.permissions as any) : {};
       return {
         ...u,
+        designation: u.designation || (u.role === 'super_admin' ? 'General Secretary' : ''),
         avatarUrl: perm.avatarUrl && perm.avatarUrl.startsWith('https://') ? perm.avatarUrl : '',
         phone: perm.phone || '',
         assignedBlocks: u.assignments.map((a) => a.blockId),
@@ -255,11 +257,12 @@ export class AdminService {
 
     const trimmedUsername = dto.username.trim().toLowerCase();
     const trimmedEmail = dto.email.trim().toLowerCase();
+    const trimmedDesignation = dto.designation?.trim();
 
-    if (!trimmedUsername || !trimmedEmail || !dto.fullName.trim() || !dto.password.trim()) {
+    if (!trimmedUsername || !trimmedEmail || !dto.fullName.trim() || !dto.password.trim() || !trimmedDesignation) {
       throw new BadRequestException({
         error: 'MISSING_REQUIRED_FIELDS',
-        message: 'All fields (full name, email, username, password) are required.',
+        message: 'All fields (full name, designation, email, username, password) are required.',
       });
     }
 
@@ -324,6 +327,7 @@ export class AdminService {
           username: trimmedUsername,
           email: trimmedEmail,
           fullName: dto.fullName.trim(),
+          designation: trimmedDesignation,
           passwordHash,
           role: 'sub_admin',
           status: 'active',
@@ -351,6 +355,7 @@ export class AdminService {
           details: `Created sub-admin ${created.fullName} (${created.username}) with scope: [${assignedBlocks.join(', ')}]`,
           newValue: {
             username: created.username,
+            designation: created.designation,
             assignedBlocks,
             permissions: sanitizedPermissions,
           },
@@ -373,6 +378,7 @@ export class AdminService {
         username: result.username,
         email: result.email,
         fullName: result.fullName,
+        designation: result.designation || '',
         role: result.role,
         status: result.status,
         permissions: result.permissions,
@@ -435,6 +441,7 @@ export class AdminService {
     const oldState = {
       username: targetUser.username,
       fullName: targetUser.fullName,
+      designation: targetUser.designation,
       status: targetUser.status,
       assignedBlocks: targetUser.assignments.map((a) => a.blockId),
       permissions: targetUser.permissions,
@@ -492,6 +499,7 @@ export class AdminService {
         data: {
           username: cleanUsername !== undefined ? cleanUsername : undefined,
           fullName: dto.fullName !== undefined ? dto.fullName.trim() : undefined,
+          designation: dto.designation !== undefined ? dto.designation.trim() : undefined,
           status: dto.status !== undefined ? dto.status : undefined,
           passwordHash: passwordHash !== undefined ? passwordHash : undefined,
           permissions: updatedPermissions,
@@ -521,6 +529,7 @@ export class AdminService {
           oldValue: oldState,
           newValue: {
             fullName: updated.fullName,
+            designation: updated.designation,
             status: updated.status,
             assignedBlocks: currentBlocks,
             permissions: updated.permissions,
@@ -545,6 +554,7 @@ export class AdminService {
         username: result.user.username,
         email: result.user.email,
         fullName: result.user.fullName,
+        designation: result.user.designation || '',
         role: result.user.role,
         status: result.user.status,
         permissions: result.user.permissions,
@@ -762,6 +772,7 @@ export class AdminService {
         username: admin.username,
         email: admin.email,
         fullName: admin.fullName,
+        designation: admin.designation || (admin.role === 'super_admin' ? 'General Secretary' : ''),
         phone: permissionsObj.phone || '',
         avatarUrl: permissionsObj.avatarUrl && permissionsObj.avatarUrl.startsWith('https://') ? permissionsObj.avatarUrl : '',
         role: admin.role,
@@ -856,13 +867,18 @@ export class AdminService {
         permissionsToSave.avatarUrl = existingPermissions.avatarUrl;
       }
 
-      // Write only fullName, email, username, and the permissions object
+      const cleanDesignation = dto.designation !== undefined
+        ? dto.designation.trim()
+        : undefined;
+
+      // Write fullName, email, username, designation, and the permissions object
       const updated = await tx.adminUser.update({
         where: { id: adminId },
         data: {
           fullName: cleanFullName,
           email: cleanEmail,
           username: cleanUsername,
+          designation: cleanDesignation !== undefined ? cleanDesignation : undefined,
           permissions: permissionsToSave,
         },
         include: { assignments: true },
@@ -876,6 +892,7 @@ export class AdminService {
           username: updated.username,
           email: updated.email,
           fullName: updated.fullName,
+          designation: updated.designation || (updated.role === 'super_admin' ? 'General Secretary' : ''),
           phone: permissionsToSave.phone || '',
           avatarUrl: permissionsToSave.avatarUrl && permissionsToSave.avatarUrl.startsWith('https://') ? permissionsToSave.avatarUrl : '',
           role: updated.role,

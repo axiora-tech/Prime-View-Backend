@@ -33,8 +33,24 @@ export class CreateMinimalBookingDto {
   email?: string;
 
   @IsString()
-  @IsNotEmpty({ message: 'Payment Reference is required (e.g. cash, cheque #, or bank deposit slip ref).' })
-  paymentReference: string;
+  @IsOptional()
+  paymentReference?: string;
+
+  @IsString()
+  @IsOptional()
+  paymentMethod?: string;
+
+  @IsString()
+  @IsOptional()
+  initialPaymentType?: string;
+
+  @IsString()
+  @IsOptional()
+  receiptFileUrl?: string;
+
+  @IsString()
+  @IsOptional()
+  receiptStorageKey?: string;
 
   @IsString()
   @IsOptional()
