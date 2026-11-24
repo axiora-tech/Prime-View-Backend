@@ -150,8 +150,8 @@ export class InventoryService {
 
       totals.total = totals.available + totals.reserved + totals.booked + totals.allotted + totals.disputedTotal + totals.adjustmentTotal;
 
-      const page = Math.max(1, parseInt(query?.page || '1', 10));
-      const pageSize = query?.pageSize ? parseInt(query.pageSize, 10) : 10;
+      const page = Math.max(1, parseInt(query?.page || '1', 10) || 1);
+      const pageSize = Math.max(1, Math.min(100, parseInt(query?.pageSize || '10', 10) || 10));
       const allStats = Array.from(statsMap.values());
       const totalBlocks = allStats.length;
 
@@ -444,8 +444,8 @@ export class InventoryService {
         });
       }
 
-      const page = Math.max(1, parseInt(query?.page || '1', 10));
-      const pageSize = query?.pageSize ? parseInt(query.pageSize, 10) : 10;
+      const page = Math.max(1, parseInt(query?.page || '1', 10) || 1);
+      const pageSize = Math.max(1, Math.min(100, parseInt(query?.pageSize || '10', 10) || 10));
       const totalBlocks = results.length;
       const paginatedStats = (query?.page && query?.pageSize)
         ? results.slice((page - 1) * pageSize, page * pageSize)

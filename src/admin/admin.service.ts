@@ -1,5 +1,6 @@
 import {
   Injectable,
+  Logger,
   ForbiddenException,
   NotFoundException,
   BadRequestException,
@@ -20,6 +21,8 @@ import * as crypto from 'crypto';
 
 @Injectable()
 export class AdminService {
+  private readonly logger = new Logger(AdminService.name);
+
   constructor(
     private prisma: PrismaService,
     private realtime: RealtimeService,
@@ -72,7 +75,7 @@ export class AdminService {
         where,
         skip,
         take,
-        orderBy: { timestamp: 'desc' },
+        orderBy: [{ timestamp: 'desc' }, { id: 'asc' }],
         select: {
           id: true,
           timestamp: true,
@@ -152,69 +155,75 @@ export class AdminService {
       });
     }
 
-    const page = Math.max(1, parseInt(query.page || '1', 10));
-    const pageSize = 10;
+    const page = Math.max(1, parseInt(query?.page || '1', 10) || 1);
+    const parsedSize = parseInt(query?.pageSize || '10', 10);
+    const pageSize = Number.isFinite(parsedSize) ? Math.max(1, Math.min(100, parsedSize)) : 10;
     const skip = (page - 1) * pageSize;
     const where: any = { role: 'sub_admin' };
 
-    if (query.search) {
+    if (query?.search) {
       where.OR = [
         { fullName: { contains: query.search, mode: 'insensitive' } },
         { username: { contains: query.search, mode: 'insensitive' } },
         { email: { contains: query.search, mode: 'insensitive' } },
       ];
     }
-    if (query.status && query.status !== 'all') {
+    if (query?.status && query.status !== 'all') {
       where.status = query.status.toLowerCase();
     }
 
-    const { subAdmins, total } = await this.prisma.withScopedSession(session, async (tx) => {
-      const total = await tx.adminUser.count({ where });
-      if (total === 0) {
-        return { subAdmins: [], total: 0 };
-      }
-      const subAdmins = await tx.adminUser.findMany({
-        where,
-        select: {
-          id: true,
-          username: true,
-          email: true,
-          fullName: true,
-          designation: true,
-          role: true,
-          status: true,
-          permissions: true,
-          createdDate: true,
-          lastLogin: true,
-          assignments: {
-            select: { blockId: true },
+    try {
+      const { subAdmins, total } = await this.prisma.withScopedSession(session, async (tx) => {
+        const total = await tx.adminUser.count({ where });
+        if (total === 0) {
+          return { subAdmins: [], total: 0 };
+        }
+        const subAdmins = await tx.adminUser.findMany({
+          where,
+          select: {
+            id: true,
+            username: true,
+            email: true,
+            fullName: true,
+            designation: true,
+            role: true,
+            status: true,
+            permissions: true,
+            createdDate: true,
+            lastLogin: true,
+            assignments: {
+              select: { blockId: true },
+            },
           },
-        },
-        orderBy: { createdDate: 'asc' },
-        skip,
-        take: pageSize,
+          orderBy: [{ createdDate: 'asc' }, { id: 'asc' }],
+          skip,
+          take: pageSize,
+        });
+        return { subAdmins, total };
       });
-      return { subAdmins, total };
-    });
 
-    const formatted = subAdmins.map((u) => {
-      const perm = (u.permissions && typeof u.permissions === 'object') ? (u.permissions as any) : {};
+      const formatted = subAdmins.map((u) => {
+        const perm = (u.permissions && typeof u.permissions === 'object') ? (u.permissions as any) : {};
+        return {
+          ...u,
+          designation: u.designation || (u.role === 'super_admin' ? 'General Secretary' : ''),
+          avatarUrl: perm.avatarUrl && perm.avatarUrl.startsWith('https://') ? perm.avatarUrl : '',
+          phone: perm.phone || '',
+          assignedBlocks: (u.assignments || []).map((a) => a.blockId),
+        };
+      });
+
       return {
-        ...u,
-        designation: u.designation || (u.role === 'super_admin' ? 'General Secretary' : ''),
-        avatarUrl: perm.avatarUrl && perm.avatarUrl.startsWith('https://') ? perm.avatarUrl : '',
-        phone: perm.phone || '',
-        assignedBlocks: u.assignments.map((a) => a.blockId),
+        ok: true,
+        subAdmins: formatted,
+        total,
+        page,
+        pageSize,
       };
-    });
-
-    return { 
-      ok: true, 
-      subAdmins: formatted,
-      total,
-      page,
-      pageSize,
-    };
+    } catch (error: any) {
+      this.logger.error(`Failed to retrieve sub-admins: ${error?.message || 'Unknown error'}`);
+      throw error;
+    }
   }
 
   /**

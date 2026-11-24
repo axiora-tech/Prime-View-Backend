@@ -829,7 +829,7 @@ export class CustomersService {
               }
             }
           },
-          orderBy: { createdDate: 'desc' },
+          orderBy: [{ createdDate: 'desc' }, { id: 'asc' }],
         }),
         tx.customer.count({
           where: {
@@ -1289,7 +1289,11 @@ export class CustomersService {
       });
     }
 
-    return customer;
+    const safeCustomer = { ...(customer as any) };
+    delete safeCustomer.passwordHash;
+    delete safeCustomer.failedLoginAttempts;
+    delete safeCustomer.lockedUntil;
+    return safeCustomer;
   }
 
   /**
@@ -4444,10 +4448,15 @@ export class CustomersService {
       session,
     );
 
+    const safeCust = { ...(updated.cust as any) };
+    delete safeCust.passwordHash;
+    delete safeCust.failedLoginAttempts;
+    delete safeCust.lockedUntil;
+
     return {
       ok: true,
       customer: {
-        ...updated.cust,
+        ...safeCust,
         applicantPhotoUrl: resolvedApplicantPhotoUrl,
       },
     };

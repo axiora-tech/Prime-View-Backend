@@ -732,7 +732,7 @@ export class BookingRequestsService {
                 },
               },
             },
-            orderBy: { createdAt: 'desc' },
+            orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
             skip,
             take: pageSize,
           }),
@@ -836,7 +836,7 @@ export class BookingRequestsService {
               },
             },
           },
-          orderBy: { createdAt: 'desc' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
           skip,
           take: pageSize,
         });

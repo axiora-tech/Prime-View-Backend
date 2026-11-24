@@ -241,13 +241,19 @@ export class AuthService {
       });
     }
 
-    this.checkAccountBurst(`member:${membershipNo.toLowerCase().trim()}`);
+    const normalizedMembershipNo = membershipNo.trim();
+    this.checkAccountBurst(`member:${normalizedMembershipNo.toLowerCase()}`);
 
     const customer = await this.prisma.withScopedSession(
       { role: 'system_auth', source: 'auth_internal' },
       async (tx) =>
-        tx.customer.findUnique({
-          where: { membershipNo },
+        tx.customer.findFirst({
+          where: {
+            membershipNo: {
+              equals: normalizedMembershipNo,
+              mode: 'insensitive',
+            },
+          },
         }),
     );
 

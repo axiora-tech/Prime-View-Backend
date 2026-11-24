@@ -293,7 +293,7 @@ export class SalesService {
               "category", "size", "price"::float, "cid", "customerName",
               "membershipNo", "registrationStatus", sale_price::float
             FROM all_sales
-            ORDER BY "bookingDate" DESC
+            ORDER BY "bookingDate" DESC, "id" ASC
             LIMIT ${pageSize} OFFSET ${offset}
           )
           SELECT
@@ -472,16 +472,7 @@ export class SalesService {
       });
     } catch (error) {
       this.logger.error('Sales history query failed', error instanceof Error ? error.stack : error);
-      if (error instanceof ForbiddenException) {
-        throw error;
-      }
-      return {
-        ok: false,
-        items: [],
-        kpis: this.emptyResult().kpis,
-        error: 'INTERNAL_SERVER_ERROR',
-        message: 'Sales history failed to load.',
-      };
+      throw error;
     }
   }
 

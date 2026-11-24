@@ -308,7 +308,7 @@ describe('PERF-07: Member Payment History Optimization Regression Test Suite', (
     const capturedArgs = mockPrisma.getCapturedPaymentFindManyArgs();
 
     // Verify ordering
-    assert.deepEqual(capturedArgs.orderBy, { dueDate: 'desc' }, 'Must preserve orderBy dueDate: desc');
+    assert.deepEqual(capturedArgs.orderBy, [{ dueDate: 'desc' }, { id: 'asc' }], 'Must preserve orderBy dueDate: desc with deterministic id tie-breaker');
 
     // Verify all scalar response fields exist
     const item = res[0];

@@ -60,8 +60,8 @@ export class PlotsService {
       const plots = await tx.plot.findMany({
         where: whereClause,
         orderBy: trimmedSearch
-          ? [{ blockId: 'asc' }, { plotNumber: 'asc' }]
-          : undefined,
+          ? [{ blockId: 'asc' }, { plotNumber: 'asc' }, { id: 'asc' }]
+          : [{ plotNumber: 'asc' }, { id: 'asc' }],
         take: trimmedSearch ? 20 : undefined,
         include: {
           currentOwner: {

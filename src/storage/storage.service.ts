@@ -500,6 +500,13 @@ export class StorageService {
               { fileUrl: { contains: cleanKey } },
             ],
           },
+          include: {
+            booking: {
+              include: {
+                plot: { select: { blockId: true } },
+              },
+            },
+          },
         });
         const c = s
           ? null
@@ -510,30 +517,68 @@ export class StorageService {
                   { fileUrl: { contains: cleanKey } },
                 ],
               },
+              include: {
+                customer: {
+                  include: {
+                    bookings: {
+                      where: { status: { notIn: ['cancelled', 'released', 'void'] } },
+                      include: {
+                        plot: { select: { blockId: true } },
+                      },
+                    },
+                  },
+                },
+              },
             });
         return { societyDoc: s, custDoc: c };
       });
 
-      if (societyDoc) {
+      const docRecord = societyDoc || custDoc;
+      if (docRecord) {
         if (session.role === 'customer') {
-          if (societyDoc.customerId !== session.customerId) {
+          if (docRecord.customerId !== session.customerId) {
             throw new ForbiddenException({
               error: 'FORBIDDEN',
               message: 'You can only view your own member documents.',
             });
           }
+          return;
         }
-        return;
-      }
 
-      if (custDoc) {
-        if (session.role === 'customer' && custDoc.customerId !== session.customerId) {
-          throw new ForbiddenException({
-            error: 'FORBIDDEN',
-            message: 'You can only view your own member documents.',
-          });
+        if (session.role === 'super_admin') {
+          return;
         }
-        return;
+
+        if (session.role === 'sub_admin') {
+          const hasPerm = Boolean(
+            session.permissions?.can_view_customers ||
+            session.permissions?.can_create_customer
+          );
+          if (!hasPerm) {
+            throw new ForbiddenException({
+              error: 'FORBIDDEN',
+              message: 'Insufficient administrative permissions to view member documents.',
+            });
+          }
+
+          if (Array.isArray(session.assignedBlocks) && session.assignedBlocks.length > 0) {
+            const blockIds: string[] = societyDoc
+              ? (societyDoc.booking?.plot?.blockId ? [societyDoc.booking.plot.blockId] : [])
+              : (custDoc?.customer?.bookings?.map((b: any) => b.plot?.blockId).filter(Boolean) || []);
+            if (blockIds.length > 0 && !blockIds.some((bId) => session.assignedBlocks.includes(bId))) {
+              throw new ForbiddenException({
+                error: 'FORBIDDEN',
+                message: 'Document belongs to a customer outside your assigned blocks.',
+              });
+            }
+          }
+          return;
+        }
+
+        throw new ForbiddenException({
+          error: 'FORBIDDEN',
+          message: 'Access denied to member documents.',
+        });
       }
 
       throw new NotFoundException({

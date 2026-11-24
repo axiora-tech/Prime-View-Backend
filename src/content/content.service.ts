@@ -94,7 +94,7 @@ export class ContentService {
         return Promise.all([
           tx.contentBlock.findMany({
             where,
-            orderBy: { lastModifiedAt: 'desc' },
+            orderBy: [{ lastModifiedAt: 'desc' }, { id: 'asc' }],
             skip,
             take: pageSize,
           }),
@@ -106,7 +106,7 @@ export class ContentService {
         return Promise.all([
           tx.contentBlock.findMany({
             where,
-            orderBy: { lastModifiedAt: 'desc' },
+            orderBy: [{ lastModifiedAt: 'desc' }, { id: 'asc' }],
             skip,
             take: pageSize,
           }),

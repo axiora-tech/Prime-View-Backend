@@ -30,7 +30,7 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
   private totalPlotLocksCleared = 0;
   private totalContentLocksCleared = 0;
   private totalReservationsExpired = 0;
-  private readonly intervalMs = Number(process.env.SWEEP_INTERVAL_MS) || 30000;
+  private readonly intervalMs = Number(process.env.SWEEP_INTERVAL_MS) || 60000;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -46,7 +46,7 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
       this.logger.error('Startup sweep failed');
     }
 
-    // 2. Schedule autonomous ticker every 30 seconds (configurable via SWEEP_INTERVAL_MS)
+    // 2. Schedule autonomous ticker every 60 seconds (configurable via SWEEP_INTERVAL_MS)
     this.timer = setInterval(async () => {
       try {
         await this.runSweep();
@@ -168,11 +168,11 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
           this.logger.log(`[SWEEP] Cleared expired plot lock for Plot ${plot.plotNumber} (${plot.blockId})`);
         }
 
-        // ── 3. Expire Active Reservations (validUntil < NOW) ──
+        // ── 3. Expire Active Reservations (validUntil <= NOW) ──
         const expiredResList = await tx.reservation.findMany({
           where: {
             status: 'active',
-            validUntil: { lt: now },
+            validUntil: { lte: now },
           },
           include: {
             plot: true,
@@ -209,7 +209,7 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
             where: {
               plotId: res.plotId,
               status: 'active',
-              validUntil: { gte: now },
+              validUntil: { gt: now },
             },
           });
 
@@ -224,10 +224,10 @@ export class SweepService implements OnModuleInit, OnModuleDestroy {
             where: { id: res.plotId },
           });
 
-          // P2-02: Ensure unbooked plots restore to available, but NEVER revert allotted or disputed plots, or plots with pending booking requests
+          // P2-02: Ensure plots restore to available ONLY if currently reserved and no active reservation or booking exists
           if (
             currentPlot &&
-            !['booked', 'allotted', 'disputed'].includes(currentPlot.status) &&
+            currentPlot.status === 'reserved' &&
             currentPlot.lockReason !== 'booking_request_pending' &&
             otherActiveRes === 0 &&
             isBooked === 0

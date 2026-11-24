@@ -172,7 +172,7 @@ export class ReservationsService {
               },
             },
           },
-          orderBy: { createdAt: 'desc' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
           skip,
           take: pageSize,
         }),

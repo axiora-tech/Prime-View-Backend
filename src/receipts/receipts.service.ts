@@ -878,7 +878,7 @@ export class ReceiptsService {
         ),
         page AS (
           SELECT * FROM filtered
-          ORDER BY "uploadedAt" DESC
+          ORDER BY "uploadedAt" DESC, "id" ASC
           LIMIT ${take} OFFSET ${skip}
         )
         SELECT
@@ -4032,7 +4032,7 @@ export class ReceiptsService {
             createdAt: true,
             updatedAt: true,
           },
-          orderBy: { createdAt: 'desc' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
           skip,
           take: pageSize,
         }),
