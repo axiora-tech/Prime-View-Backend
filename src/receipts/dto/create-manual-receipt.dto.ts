@@ -87,7 +87,7 @@ export class CreateManualReceiptDto {
 
   @IsString()
   @IsNotEmpty({ message: 'On Account Of line is required' })
-  @MaxLength(80, { message: 'On Account Of line cannot exceed 80 characters' })
+  @MaxLength(300, { message: 'On Account Of line cannot exceed 300 characters' })
   onAccountOf: string;
 
   @IsNumber()

@@ -1950,19 +1950,20 @@ export class ReceiptsService {
           });
           if (currentPr) {
             paymentFeeType = currentPr.feeType;
-            const existingPaid = Number(currentPr.paidAmount || 0);
+            const existingPaid = Math.round(Number(currentPr.paidAmount || 0) * 100) / 100;
+            const targetAmount = Math.round(Number(currentPr.amount) * 100) / 100;
 
-            // Rule 8: Accepting a re-upload must not add the same bill twice.
-            // Kokab's Bi-Annual #1 is already verified by MZN-09.
-            // If already fully paid, do not add receipt.amount onto this bill!
-            let amountToApply = Number(receipt.amount);
-            if (receipt.replacesReceiptId) {
-              const needed = Math.max(0, Number(currentPr.amount) - existingPaid);
+            // Guard: Record Only / already settled bills must not double-count
+            let amountToApply = Math.round(Number(receipt.amount) * 100) / 100;
+            if (currentPr.status === 'paid' && existingPaid >= targetAmount) {
+              amountToApply = 0;
+            } else if (receipt.replacesReceiptId || existingPaid + amountToApply > targetAmount) {
+              const needed = Math.max(0, targetAmount - existingPaid);
               amountToApply = Math.min(amountToApply, needed);
             }
 
-            const newPaidAmount = existingPaid + amountToApply;
-            const isFullyPaid = newPaidAmount >= Number(currentPr.amount);
+            const newPaidAmount = Math.round((existingPaid + amountToApply) * 100) / 100;
+            const isFullyPaid = newPaidAmount >= targetAmount;
             const newStatus = isFullyPaid ? 'paid' : (newPaidAmount > 0 ? 'partially_paid' : currentPr.status);
 
             await tx.paymentRecord.update({
@@ -1977,11 +1978,16 @@ export class ReceiptsService {
           }
         }
 
-        const plotPromoted = await maybeAllotIfFullyPaid(
-          tx,
-          receipt.bookingId,
-          session.adminId || session.username || 'system',
-        );
+        let plotPromoted = false;
+        try {
+          plotPromoted = await maybeAllotIfFullyPaid(
+            tx,
+            receipt.bookingId,
+            session.adminId || session.username || 'system',
+          );
+        } catch (allotErr) {
+          // auto-allot failure shouldn't abort receipt verification
+        }
 
         let promotedPlotId: string | null = null;
         let promotedPlotNumber: string | null = null;
@@ -3640,8 +3646,8 @@ export class ReceiptsService {
     if (!dto.onAccountOf || !dto.onAccountOf.trim()) {
       throw new BadRequestException({ error: 'INVALID_INPUT', message: 'On Account Of line is required' });
     }
-    if (dto.onAccountOf.trim().length > 80) {
-      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'On Account Of line cannot exceed 80 characters' });
+    if (dto.onAccountOf.trim().length > 300) {
+      throw new BadRequestException({ error: 'INVALID_INPUT', message: 'On Account Of line cannot exceed 300 characters' });
     }
 
     const cleanIdempotencyKey = (idempotencyKey || '').trim();
