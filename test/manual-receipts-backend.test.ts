@@ -301,7 +301,7 @@ describe('Manual Receipts Backend Test Suite', () => {
       (err: any) => err.message.includes('Other category label is required')
     );
 
-    // Oversized On Account Of line (> 80 chars)
+    // Oversized On Account Of line (> 300 chars)
     await assert.rejects(
       async () => {
         await realService.createManualReceipt(
@@ -311,13 +311,13 @@ describe('Manual Receipts Backend Test Suite', () => {
             paymentMode: 'Cash',
             amount: 50000,
             paymentCategory: 'Installment',
-            onAccountOf: 'A'.repeat(81),
+            onAccountOf: 'A'.repeat(301),
           } as any,
           superAdminSession,
           'idemp-val-6'
         );
       },
-      (err: any) => err.message.includes('80 characters')
+      (err: any) => err.message.includes('300 characters')
     );
   });
 
@@ -493,10 +493,10 @@ describe('Manual Receipts Backend Test Suite', () => {
     assert.equal(verifyBySlip.amount, 520833);
     assert.equal(verifyBySlip.issuer, 'Chief Super Admin');
 
-    // 2. Field isolation: MUST NOT contain fatherOrHusbandName, bankName, or transactionReference
-    assert.equal((verifyBySlip as any).fatherOrHusbandName, undefined);
-    assert.equal((verifyBySlip as any).bankName, undefined);
-    assert.equal((verifyBySlip as any).transactionReference, undefined);
+    // 2. Deposit data inclusion: MUST contain bankName, transactionReference, and paymentMode
+    assert.equal(verifyBySlip.bankName, 'Faysal Bank');
+    assert.equal(verifyBySlip.transactionReference, 'FBL-10293');
+    assert.equal(verifyBySlip.paymentMode, 'Bank');
 
     // 3. Verify by verificationToken
     const verifyByToken: any = await realService.publicVerifySlip(receipt.verificationToken);
@@ -537,10 +537,11 @@ describe('Manual Receipts Backend Test Suite', () => {
     assert.ok(listSearch.data.some((r: any) => r.memberName.includes('Kokab')));
   });
 
-  test('7. Duplicate custom slip number validation rejects exact, whitespace, and case variants with 409', async () => {
-    const issued: any = await realService.createManualReceipt(
+  test('7. Backend auto-generates unique receipt numbers, ignoring untrusted client input and preventing collisions', async () => {
+    // Attempting to pass a client-supplied slip number is ignored in favor of backend auto-generation
+    const issued1: any = await realService.createManualReceipt(
       {
-        slipNumber: 'PC1153899239853062',
+        slipNumber: 'CLIENT_ATTEMPT_12345',
         memberName: 'Zafrana Pirzaman',
         cnic: '13101-1234567-0',
         plotNumber: '89',
@@ -556,38 +557,35 @@ describe('Manual Receipts Backend Test Suite', () => {
         onAccountOf: 'Down Payment',
       } as any,
       superAdminSession,
-      'idemp-dup-custom-1'
+      'idemp-auto-num-1'
     );
-    assert.equal(issued.slipNumber, 'PC1153899239853062');
 
-    // Exact, trimmed, and lowercase variants must all reject with HTTP 409 SLIP_NUMBER_ALREADY_EXISTS
-    for (const candidate of ['PC1153899239853062', '  PC1153899239853062  ', 'pc1153899239853062']) {
-      await assert.rejects(
-        async () => {
-          await realService.createManualReceipt(
-            {
-              slipNumber: candidate,
-              memberName: 'Another Member',
-              receiptDate: '2026-10-27',
-              paymentMode: 'Cash',
-              amount: 50000,
-              paymentCategory: 'Installment',
-              onAccountOf: 'Test duplicate',
-            } as any,
-            superAdminSession,
-            `idemp-dup-custom-${candidate.trim()}-${Math.random()}`
-          );
-        },
-        (err: any) => err.status === 409 && err.response?.error === 'SLIP_NUMBER_ALREADY_EXISTS'
-      );
-    }
+    // Assert auto-generated official format, not client-supplied string
+    assert.notEqual(issued1.slipNumber, 'CLIENT_ATTEMPT_12345');
+    assert.match(issued1.slipNumber, /^PV-SLIP-\d{4}-/);
 
-    // Confirm listing finds the custom slip with full display fields
-    const bySlip = await realService.getManualReceipts({ search: 'PC1153899239853062', status: 'all' }, superAdminSession);
-    assert.equal(bySlip.data.length, 1);
-    assert.equal(bySlip.data[0].slipNumber, 'PC1153899239853062');
-    assert.equal(bySlip.data[0].plotNumber, '89');
-    assert.equal(bySlip.data[0].blockName, 'Overseas Block');
+    // Successive receipt receives a distinct unique number
+    const issued2: any = await realService.createManualReceipt(
+      {
+        memberName: 'Tariq Mehmood',
+        receiptDate: '2026-10-27',
+        paymentMode: 'Cash',
+        amount: 80000,
+        paymentCategory: 'Installment',
+        onAccountOf: 'Monthly installment #3',
+      } as any,
+      superAdminSession,
+      'idemp-auto-num-2'
+    );
+
+    assert.notEqual(issued1.slipNumber, issued2.slipNumber);
+    assert.match(issued2.slipNumber, /^PV-SLIP-\d{4}-/);
+
+    // Reopening/viewing does not regenerate or alter the assigned receipt number
+    const fetched1 = await realService.publicVerifySlip(issued1.slipNumber);
+    assert.equal(fetched1?.slipNumber, issued1.slipNumber);
+    assert.equal(fetched1?.bankName, 'Bank Alfalah Limited');
+    assert.equal(fetched1?.transactionReference, 'PC1153899239853062');
   });
 });
 

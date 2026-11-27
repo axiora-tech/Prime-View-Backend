@@ -37,7 +37,7 @@ import { updatePlotStatus, maybeAllotIfFullyPaid } from '../plots/update-plot-st
 import { generateSchedule } from '../common/schedule-calculator';
 import { assertAuthorizedForCustomPercentages, STANDARD_INSTALLMENT_PLAN } from '../common/installment-validation';
 import { buildReceiptCanonicalString, computeReceiptHmac } from '../receipts/receipts.service';
-import { generateSlipNumber } from '../receipts/receipt-number.generator';
+import { generateSlipNumber, reserveOfficialSlipNumber, commitOfficialSlipNumber } from '../receipts/receipt-number.generator';
 
 @Injectable()
 export class CustomersService {
@@ -401,15 +401,13 @@ export class CustomersService {
       return existingReceipt;
     }
 
-    // Generate collision-resistant official slip number
-    let slipNumber = generateSlipNumber(params.now.getFullYear());
-    let collision = await tx.receiptSubmission.findUnique({ where: { slipNumber } });
-    let attempts = 0;
-    while (collision && attempts < 5) {
-      slipNumber = generateSlipNumber(params.now.getFullYear());
-      collision = await tx.receiptSubmission.findUnique({ where: { slipNumber } });
-      attempts++;
-    }
+    const receiptId = `rcpt-dp-${params.bookingId}`;
+
+    // Centralized advisory-locked, multi-table checked, DB-backed reservation
+    const { slipNumber, reservationId, formatVersion } = await reserveOfficialSlipNumber(tx, {
+      receiptId,
+      year: params.now.getFullYear(),
+    });
 
     const verificationToken = crypto.randomBytes(16).toString('hex');
     const securityHash = crypto
@@ -426,8 +424,6 @@ export class CustomersService {
 
     const cleanCnic = (params.customer.cnic || '').replace(/\D/g, '');
     const cnicLast4 = cleanCnic.length >= 4 ? cleanCnic.slice(-4) : cleanCnic;
-
-    const receiptId = `rcpt-dp-${params.bookingId}`;
 
     const canonicalString = buildReceiptCanonicalString({
       receiptId,
@@ -478,7 +474,7 @@ export class CustomersService {
         verifiedByAdminId: issuedByAdminId,
         verifiedAt: params.now,
         slipNumber,
-        slipNumberFormatVersion: 1,
+        slipNumberFormatVersion: formatVersion,
         securityHash,
         verificationToken,
         qrTarget,
@@ -496,6 +492,9 @@ export class CustomersService {
         issuedAtSnapshot: params.now,
       },
     });
+
+    // Mark reservation as permanently committed to this receipt
+    await commitOfficialSlipNumber(tx, reservationId, receiptId);
 
     await tx.paymentAllocation.create({
       data: {
@@ -565,15 +564,11 @@ export class CustomersService {
     );
     const replacesReceiptId = eligiblePredecessor ? eligiblePredecessor.id : undefined;
 
-    // 4. Generate collision-resistant official slip number
-    let slipNumber = generateSlipNumber(params.now.getFullYear());
-    let collision = await tx.receiptSubmission.findUnique({ where: { slipNumber } });
-    let attempts = 0;
-    while (collision && attempts < 5) {
-      slipNumber = generateSlipNumber(params.now.getFullYear());
-      collision = await tx.receiptSubmission.findUnique({ where: { slipNumber } });
-      attempts++;
-    }
+    // 4. Centralized advisory-locked, multi-table checked, DB-backed reservation
+    const { slipNumber, reservationId, formatVersion } = await reserveOfficialSlipNumber(tx, {
+      receiptId,
+      year: params.now.getFullYear(),
+    });
 
     const verificationToken = crypto.randomBytes(16).toString('hex');
     const securityHash = crypto
@@ -640,7 +635,7 @@ export class CustomersService {
         verifiedByAdminId: issuedByAdminId,
         verifiedAt: params.now,
         slipNumber,
-        slipNumberFormatVersion: 1,
+        slipNumberFormatVersion: formatVersion,
         securityHash,
         verificationToken,
         qrTarget,
@@ -659,6 +654,9 @@ export class CustomersService {
         ...(replacesReceiptId ? { replacesReceiptId } : {}),
       },
     });
+
+    // Mark reservation as permanently committed to this receipt
+    await commitOfficialSlipNumber(tx, reservationId, receiptId);
 
     await tx.paymentAllocation.create({
       data: {

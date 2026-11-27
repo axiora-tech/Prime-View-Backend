@@ -24,7 +24,7 @@ import { Prisma, ReceiptStatus, PlotStatus } from '@prisma/client';
 import { StorageService } from '../storage/storage.service';
 import { allocateBalloon, PaymentRecordRow } from './balloon-engine';
 import { updatePlotStatus, maybeAllotIfFullyPaid } from '../plots/update-plot-status';
-import { generateSlipNumber } from './receipt-number.generator';
+import { generateSlipNumber, reserveOfficialSlipNumber, commitOfficialSlipNumber } from './receipt-number.generator';
 import {
   buildManualReceiptCanonicalString,
   generateSecurityHash,
@@ -1695,70 +1695,14 @@ export class ReceiptsService {
           });
         }
 
-        // ── 4. RESERVE SLIP NUMBER (3 tries on unique collision, then 503) ──
-        // Acquire transaction-scoped advisory lock to prevent concurrent slip allocation race
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('receipt_reservation_lock'))`;
-
-        let slipNumber: string | null = null;
-        let reservationId: string | null = null;
-
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          const candidate = formatVersion === 2
-            ? generateSlipNumber(year)
-            : `PV-SLIP-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-          // Check against pre-existing receipts in ReceiptSubmission and ManualReceipt
-          const existingInReceipts = await tx.receiptSubmission.findUnique({
-            where: { slipNumber: candidate },
-            select: { id: true },
-          });
-          const existingInManual = await tx.manualReceipt.findUnique({
-            where: { slipNumber: candidate },
-            select: { id: true },
-          });
-          if (existingInReceipts || existingInManual) {
-            if (attempt === 3) {
-              throw new ServiceUnavailableException({
-                error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
-                message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
-              });
-            }
-            continue;
-          }
-
-          try {
-            const resRow = await tx.receiptNumberReservation.create({
-              data: {
-                slipNumber: candidate,
-                status: 'RESERVED',
-                receiptId: receipt.id,
-              },
-            });
-            slipNumber = candidate;
-            reservationId = resRow.id;
-            activeSlipNumber = candidate;
-            activeReservationId = resRow.id;
-            break;
-          } catch (resErr: any) {
-            if (resErr.code === 'P2002' || resErr.message?.includes('unique') || resErr.message?.includes('duplicate key')) {
-              if (attempt === 3) {
-                throw new ServiceUnavailableException({
-                  error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
-                  message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
-                });
-              }
-              continue; // retry only the reservation!
-            }
-            throw resErr;
-          }
-        }
-
-        if (!slipNumber || !reservationId) {
-          throw new ServiceUnavailableException({
-            error: 'SLIP_NUMBER_RESERVATION_FAILED',
-            message: 'Failed to reserve an official slip number.',
-          });
-        }
+        // ── 4. RESERVE SLIP NUMBER VIA CENTRAL RESERVATION ENGINE ──
+        const { slipNumber, reservationId } = await reserveOfficialSlipNumber(tx, {
+          receiptId: receipt.id,
+          year,
+          formatVersion,
+        });
+        activeSlipNumber = slipNumber;
+        activeReservationId = reservationId;
 
         const hexA = Math.random().toString(16).substring(2, 6).toUpperCase();
         const hexB = Math.random().toString(16).substring(2, 6).toUpperCase();
@@ -2963,6 +2907,7 @@ export class ReceiptsService {
           status: true,
           depositoryBank: true,
           transactionRef: true,
+          previewData: true,
           verifiedAt: true,
           cancelledAt: true,
           customer: {
@@ -3100,6 +3045,14 @@ export class ReceiptsService {
             category: manual.paymentCategory === 'Other' && manual.otherCategoryLabel
               ? `Other: ${manual.otherCategoryLabel}`
               : manual.paymentCategory,
+            paymentMode: manual.paymentMode ?? null,
+            bankName: manual.bankName ?? null,
+            depositoryBank: manual.bankName ?? null,
+            transactionReference: manual.transactionReference ?? null,
+            transactionRef: manual.transactionReference ?? null,
+            depositDate: manual.depositDate
+              ? (manual.depositDate instanceof Date ? manual.depositDate.toISOString().split('T')[0] : String(manual.depositDate).split('T')[0])
+              : null,
             amount: manual.amount,
             paymentDate,
             issuer: stripRoleFromOfficerName(manual.issuedByName) || null,
@@ -3227,6 +3180,20 @@ export class ReceiptsService {
           };
         }
 
+        const rawPreview = receipt.previewData as any;
+        let inferredPaymentMode = 'Bank';
+        if (rawPreview?.paymentMode && typeof rawPreview.paymentMode === 'string') {
+          const pm = rawPreview.paymentMode.trim().toLowerCase();
+          if (pm.includes('cash')) inferredPaymentMode = 'Cash';
+          else if (pm.includes('cheque') || pm.includes('check')) inferredPaymentMode = 'Cheque';
+          else if (pm.includes('bank') || pm.includes('online') || pm.includes('transfer')) inferredPaymentMode = 'Bank';
+          else inferredPaymentMode = rawPreview.paymentMode.trim();
+        } else if (receipt.depositoryBank && receipt.depositoryBank.toLowerCase().includes('cash')) {
+          inferredPaymentMode = 'Cash';
+        } else if (receipt.depositoryBank && (receipt.depositoryBank.toLowerCase().includes('cheque') || receipt.depositoryBank.toLowerCase().includes('check'))) {
+          inferredPaymentMode = 'Cheque';
+        }
+
         const isSigned = receipt.hashKeyVersion !== null && receipt.hashKeyVersion !== undefined;
 
         if (isSigned) {
@@ -3251,6 +3218,12 @@ export class ReceiptsService {
             plotNumber: receipt.plotNumberSnapshot ?? null,
             amount: receipt.amountSnapshot,
             paymentDate,
+            paymentMode: inferredPaymentMode,
+            depositoryBank: receipt.depositoryBank || null,
+            bankName: receipt.depositoryBank || null,
+            transactionRef: receipt.transactionRef || null,
+            transactionReference: receipt.transactionRef || null,
+            depositDate: paymentDate,
             issuer: stripRoleFromOfficerName(receipt.issuedByNameSnapshot) || null,
             securityHashDisplay: receipt.integrityHash ? receipt.integrityHash.substring(0, 16) : null,
             hashKeyVersion: receipt.hashKeyVersion,
@@ -3293,6 +3266,12 @@ export class ReceiptsService {
           installmentLabel: paymentDetails,
           amount: receipt.amount,
           paymentDate,
+          paymentMode: inferredPaymentMode,
+          depositoryBank: receipt.depositoryBank || null,
+          bankName: receipt.depositoryBank || null,
+          transactionRef: receipt.transactionRef || null,
+          transactionReference: receipt.transactionRef || null,
+          depositDate: paymentDate,
           securityHash: receipt.securityHash || null,
           securityHashDisplay: receipt.securityHash || null,
           hashKeyVersion: null,
@@ -3707,112 +3686,11 @@ export class ReceiptsService {
         }
       }
 
-      // 2. Reserve slip number (custom or generated with 3 collision attempts)
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('receipt_reservation_lock'))`;
-      const formatVersion = Number(process.env.RECEIPT_NUMBER_FORMAT_VERSION || '2');
+      // 2. Reserve slip number via centralized reservation engine
       const year = new Date().getFullYear();
-      let slipNumber: string | null = null;
-      let reservationId: string | null = null;
-
-      const customCandidate = dto.slipNumber?.trim();
-      if (customCandidate) {
-        const inSubmissions = await tx.receiptSubmission.findFirst({
-          where: { slipNumber: { equals: customCandidate, mode: 'insensitive' } },
-          select: { id: true, slipNumber: true },
-        });
-        const inManual = await tx.manualReceipt.findFirst({
-          where: { slipNumber: { equals: customCandidate, mode: 'insensitive' } },
-          select: { id: true, slipNumber: true },
-        });
-        const inReservations =
-          typeof (tx.receiptNumberReservation as any).findFirst === 'function'
-            ? await tx.receiptNumberReservation.findFirst({
-                where: { slipNumber: { equals: customCandidate, mode: 'insensitive' } },
-                select: { id: true, slipNumber: true },
-              })
-            : null;
-
-        if (inSubmissions || inManual || inReservations) {
-          throw new ConflictException({
-            error: 'SLIP_NUMBER_ALREADY_EXISTS',
-            message: `Slip number ${customCandidate} is already in use. Please provide a unique number or leave empty to auto-generate.`,
-          });
-        }
-
-        try {
-          const resRow = await tx.receiptNumberReservation.create({
-            data: {
-              slipNumber: customCandidate,
-              status: 'RESERVED',
-            },
-          });
-          slipNumber = customCandidate;
-          reservationId = resRow.id;
-        } catch (resErr: any) {
-          if (resErr.code === 'P2002' || resErr.message?.includes('unique') || resErr.message?.includes('duplicate key')) {
-            throw new ConflictException({
-              error: 'SLIP_NUMBER_ALREADY_EXISTS',
-              message: `Slip number ${customCandidate} is already in use. Please provide a unique number.`,
-            });
-          }
-          throw resErr;
-        }
-      } else {
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          const candidate = formatVersion === 2
-            ? generateSlipNumber(year)
-            : `PV-SLIP-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
-
-          const inSubmissions = await tx.receiptSubmission.findUnique({
-            where: { slipNumber: candidate },
-            select: { id: true },
-          });
-          const inManual = await tx.manualReceipt.findUnique({
-            where: { slipNumber: candidate },
-            select: { id: true },
-          });
-
-          if (inSubmissions || inManual) {
-            if (attempt === 3) {
-              throw new ServiceUnavailableException({
-                error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
-                message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
-              });
-            }
-            continue;
-          }
-
-          try {
-            const resRow = await tx.receiptNumberReservation.create({
-              data: {
-                slipNumber: candidate,
-                status: 'RESERVED',
-              },
-            });
-            slipNumber = candidate;
-            reservationId = resRow.id;
-            break;
-          } catch (resErr: any) {
-            if (resErr.code === 'P2002' || resErr.message?.includes('unique') || resErr.message?.includes('duplicate key')) {
-              if (attempt === 3) {
-                throw new ServiceUnavailableException({
-                  error: 'SLIP_NUMBER_COLLISION_EXHAUSTED',
-                  message: 'Unable to reserve a unique slip number after 3 attempts. Please retry.',
-                });
-              }
-              continue;
-            }
-            throw resErr;
-          }
-        }
-      }
-
-      if (!slipNumber || !reservationId) {
-        throw new ServiceUnavailableException({
-          error: 'SLIP_NUMBER_RESERVATION_FAILED',
-          message: 'Failed to reserve an official slip number.',
-        });
-      }
+      const { slipNumber, reservationId, formatVersion } = await reserveOfficialSlipNumber(tx, {
+        year,
+      });
 
       // 3. Security Hash & Verification Token
       const securityHash = generateSecurityHash();
