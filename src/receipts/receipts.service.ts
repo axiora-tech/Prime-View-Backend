@@ -3686,9 +3686,16 @@ export class ReceiptsService {
         }
       }
 
-      // 2. Reserve slip number via centralized reservation engine
+      // 2. Reserve slip number via centralized reservation engine (supports CUSTOM and AUTO)
       const year = new Date().getFullYear();
+      const requestedMode = (dto.receiptNumberMode || '').toUpperCase();
+      const isCustomMode =
+        requestedMode === 'CUSTOM' ||
+        (requestedMode !== 'AUTO' && Boolean(dto.slipNumber && dto.slipNumber.trim().length > 0));
+
       const { slipNumber, reservationId, formatVersion } = await reserveOfficialSlipNumber(tx, {
+        mode: isCustomMode ? 'CUSTOM' : 'AUTO',
+        customSlipNumber: isCustomMode ? dto.slipNumber : undefined,
         year,
       });
 

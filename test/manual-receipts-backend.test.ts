@@ -537,10 +537,11 @@ describe('Manual Receipts Backend Test Suite', () => {
     assert.ok(listSearch.data.some((r: any) => r.memberName.includes('Kokab')));
   });
 
-  test('7. Backend auto-generates unique receipt numbers, ignoring untrusted client input and preventing collisions', async () => {
-    // Attempting to pass a client-supplied slip number is ignored in favor of backend auto-generation
+  test('7. Backend auto-generates unique receipt numbers, ignoring untrusted client input when in AUTO mode and preventing collisions', async () => {
+    // When receiptNumberMode is AUTO, any client-supplied slip number is ignored in favor of backend auto-generation
     const issued1: any = await realService.createManualReceipt(
       {
+        receiptNumberMode: 'AUTO',
         slipNumber: 'CLIENT_ATTEMPT_12345',
         memberName: 'Zafrana Pirzaman',
         cnic: '13101-1234567-0',
@@ -567,6 +568,7 @@ describe('Manual Receipts Backend Test Suite', () => {
     // Successive receipt receives a distinct unique number
     const issued2: any = await realService.createManualReceipt(
       {
+        receiptNumberMode: 'AUTO',
         memberName: 'Tariq Mehmood',
         receiptDate: '2026-10-27',
         paymentMode: 'Cash',
@@ -586,6 +588,121 @@ describe('Manual Receipts Backend Test Suite', () => {
     assert.equal(fetched1?.slipNumber, issued1.slipNumber);
     assert.equal(fetched1?.bankName, 'Bank Alfalah Limited');
     assert.equal(fetched1?.transactionReference, 'PC1153899239853062');
+  });
+
+  test('8. Custom receipt numbering: accepts valid custom numbers, preserves leading zeros and exact casing', async () => {
+    // 1. Custom numeric with leading zeros: '00145'
+    const issuedCustom1: any = await realService.createManualReceipt(
+      {
+        receiptNumberMode: 'CUSTOM',
+        slipNumber: '  00145  ', // Accidental whitespace trimmed, leading zeros preserved
+        memberName: 'Dr. Abdul Qadeer',
+        cnic: '13101-9876543-1',
+        receiptDate: '2026-10-27',
+        paymentMode: 'Cash',
+        amount: 250000,
+        paymentCategory: 'Booking',
+        onAccountOf: 'Initial Booking Token',
+      } as any,
+      superAdminSession,
+      'idemp-custom-num-1'
+    );
+
+    assert.equal(issuedCustom1.slipNumber, '00145');
+
+    // 2. Custom alphanumeric: 'REC-786'
+    const issuedCustom2: any = await realService.createManualReceipt(
+      {
+        receiptNumberMode: 'CUSTOM',
+        slipNumber: 'REC-786',
+        memberName: 'Sardar Usman',
+        receiptDate: '2026-10-27',
+        paymentMode: 'Cash',
+        amount: 500000,
+        paymentCategory: 'Installment',
+        onAccountOf: 'Quarterly Installment',
+      } as any,
+      superAdminSession,
+      'idemp-custom-num-2'
+    );
+
+    assert.equal(issuedCustom2.slipNumber, 'REC-786');
+
+    // Verification by custom slip number works and preserves display
+    const verifyCustom = await realService.publicVerifySlip('00145');
+    assert.equal(verifyCustom?.slipNumber, '00145');
+    assert.equal(verifyCustom?.status, 'verified');
+  });
+
+  test('9. Custom receipt numbering: rejects duplicate numbers (case-insensitive) with HTTP 409 Conflict', async () => {
+    // Attempting to reuse 'REC-786' with lowercase 'rec-786' must be rejected with 409 Conflict
+    await assert.rejects(
+      async () => {
+        await realService.createManualReceipt(
+          {
+            receiptNumberMode: 'CUSTOM',
+            slipNumber: 'rec-786', // Case-insensitive duplicate of existing 'REC-786'
+            memberName: 'Another Member',
+            receiptDate: '2026-10-27',
+            paymentMode: 'Cash',
+            amount: 100000,
+            paymentCategory: 'Installment',
+            onAccountOf: 'Installment fee',
+          } as any,
+          superAdminSession,
+          'idemp-conflict-test'
+        );
+      },
+      (err: any) => {
+        assert.equal(err.status, 409);
+        assert.ok(err.message.includes('already in use'));
+        return true;
+      }
+    );
+  });
+
+  test('10. Custom receipt numbering: rejects invalid characters or blank custom number with HTTP 400', async () => {
+    // Blank custom number
+    await assert.rejects(
+      async () => {
+        await realService.createManualReceipt(
+          {
+            receiptNumberMode: 'CUSTOM',
+            slipNumber: '   ',
+            memberName: 'Test Member',
+            receiptDate: '2026-10-27',
+            paymentMode: 'Cash',
+            amount: 50000,
+            paymentCategory: 'Installment',
+            onAccountOf: 'Fee',
+          } as any,
+          superAdminSession,
+          'idemp-invalid-1'
+        );
+      },
+      (err: any) => err.message.includes('cannot be blank')
+    );
+
+    // Invalid characters
+    await assert.rejects(
+      async () => {
+        await realService.createManualReceipt(
+          {
+            receiptNumberMode: 'CUSTOM',
+            slipNumber: 'REC$999',
+            memberName: 'Test Member',
+            receiptDate: '2026-10-27',
+            paymentMode: 'Cash',
+            amount: 50000,
+            paymentCategory: 'Installment',
+            onAccountOf: 'Fee',
+          } as any,
+          superAdminSession,
+          'idemp-invalid-2'
+        );
+      },
+      (err: any) => err.message.includes('invalid characters')
+    );
   });
 });
 

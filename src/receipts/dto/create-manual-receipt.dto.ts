@@ -12,6 +12,14 @@ import {
 export class CreateManualReceiptDto {
   @IsOptional()
   @IsString()
+  @IsIn(['CUSTOM', 'AUTO', 'custom', 'auto'], {
+    message: 'receiptNumberMode must be either CUSTOM or AUTO',
+  })
+  receiptNumberMode?: 'CUSTOM' | 'AUTO' | 'custom' | 'auto';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60, { message: 'Receipt number cannot exceed 60 characters' })
   slipNumber?: string;
 
   @IsString()
