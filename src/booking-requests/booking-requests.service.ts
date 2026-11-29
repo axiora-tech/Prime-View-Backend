@@ -839,7 +839,11 @@ export class BookingRequestsService {
       if (request.sourceReservationId) {
         await tx.reservation.updateMany({
           where: { id: request.sourceReservationId },
-          data: { status: ReservationStatus.superseded },
+          data: {
+            status: ReservationStatus.superseded,
+            supersededAt: now,
+            supersededByBookingId: booking.id,
+          },
         });
       }
 

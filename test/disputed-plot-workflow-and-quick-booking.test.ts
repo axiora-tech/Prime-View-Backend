@@ -145,6 +145,12 @@ describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () =
           },
           findFirst: async ({ where }: any) => {
             let res = [...bookings];
+            if (where?.plotId) {
+              res = res.filter((b) => b.plotId === where.plotId);
+            }
+            if (where?.status?.notIn) {
+              res = res.filter((b) => !where.status.notIn.includes(b.status));
+            }
             if (where?.OR) {
               res = res.filter((b) =>
                 where.OR.some((cond: any) => {
@@ -269,6 +275,8 @@ describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () =
             auditEntries.push({ id: `audit-${Date.now()}`, ...data });
             return { id: `audit-${Date.now()}`, ...data };
           },
+          findFirst: async () => null,
+          findMany: async () => [],
         },
         reservation: {
           findFirst: async () => null,
@@ -692,6 +700,7 @@ describe('Disputed Plot Workflow & Quick Booking Comprehensive Test Suite', () =
         phone: '03001239876',
         city: 'Rawalpindi',
         price: 3200000,
+        priceChangeReason: 'Higher price offered',
         paymentMethod: 'Bank',
         initialPaymentType: 'Halfyear Payment',
         receiptStorageKey: 'receipts/naveed_deposit_slip.jpg',
