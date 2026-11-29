@@ -34,6 +34,7 @@ import { UploadCustomerDocumentDto } from './dto/customer-document.dto';
 import { UpdateCustomerProfileDto } from './dto/update-customer-profile.dto';
 import { ChangeCustomerPasswordDto } from './dto/change-customer-password.dto';
 import { updatePlotStatus, maybeAllotIfFullyPaid } from '../plots/update-plot-status';
+import { assertPlotAvailableAndLock } from '../plots/concurrency-guard';
 import { generateSchedule } from '../common/schedule-calculator';
 import { assertAuthorizedForCustomPercentages, STANDARD_INSTALLMENT_PLAN } from '../common/installment-validation';
 import { buildReceiptCanonicalString, computeReceiptHmac } from '../receipts/receipts.service';
@@ -1670,13 +1671,8 @@ export class CustomersService {
       });
     }
 
-    let effectivePrice = Number(plot.price);
-    const canSetPrice =
-      isSuper ||
-      ((hasBox1 || hasBox2) &&
-        Array.isArray(session.assignedBlocks) &&
-        session.assignedBlocks.includes(plot.blockId));
-
+    // F-20: Plot.price is server-authoritative for booking creation.
+    // Client-supplied plotPrice cannot alter master inventory pricing.
     if (dto.plotPrice !== undefined && dto.plotPrice !== null) {
       const parsedPrice = Number(dto.plotPrice);
       if (isNaN(parsedPrice) || parsedPrice <= 0) {
@@ -1685,14 +1681,14 @@ export class CustomersService {
           message: 'Total Payment (Plot Price) must be a valid positive amount greater than zero.',
         });
       }
-      if (!canSetPrice) {
-        throw new ForbiddenException({
-          error: 'FORBIDDEN',
-          message: 'You do not have permission to set plot price in this block.',
+      if (parsedPrice !== Number(plot.price)) {
+        throw new BadRequestException({
+          error: 'PRICE_MISMATCH',
+          message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
         });
       }
-      effectivePrice = parsedPrice;
     }
+    const effectivePrice = Number(plot.price);
 
     if (effectivePrice <= 0 || effectivePrice % 10 !== 0 || !Number.isInteger(effectivePrice)) {
       throw new BadRequestException({
@@ -1714,8 +1710,10 @@ export class CustomersService {
     const bookingId = `book-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
-      // 0. Concurrency Hardening: Acquire explicit pessimistic PostgreSQL row lock on target Plot
-      await tx.$queryRaw`SELECT 1 FROM "Plot" WHERE id = ${dto.plotId} FOR UPDATE;`;
+      // 0. Concurrency Hardening (F-22): Acquire explicit pessimistic PostgreSQL row lock and assert availability
+      const lockedPlot = await assertPlotAvailableAndLock(tx, dto.plotId, {
+        sourceReservationId: dto.reservationId,
+      });
 
       // 1. Resolve Customer (Explicit customerId / matchedCustomerId -> CNIC match -> Create minimal if new. Name match is NEVER auto-attached!)
       const targetCustomerId = dto.customerId || dto.matchedCustomerId;
@@ -1795,32 +1793,8 @@ export class CustomersService {
         });
       }
 
-      // 2. Create Booking (Only holds the plot as booked)
-      if (effectivePrice !== Number(plot.price)) {
-        const existingPlotBills = await tx.paymentRecord.findMany({
-          where: {
-            booking: { plotId: plot.id },
-          },
-          select: {
-            id: true,
-            paidAmount: true,
-            status: true,
-          },
-        });
-        const hasPaidBill = existingPlotBills.some((b) => Number(b.paidAmount) > 0 || b.status === PaymentStatus.paid);
-        if (hasPaidBill) {
-          throw new BadRequestException({
-            error: 'PRICE_CHANGE_FORBIDDEN',
-            message: 'Cannot change plot price because payments have already been recorded against this plot.',
-          });
-        }
-
-        await tx.plot.update({
-          where: { id: plot.id },
-          data: { price: effectivePrice },
-        });
-        plot.price = effectivePrice as any;
-      }
+      // 2. Create Booking (Only holds the plot as booked at authoritative master price)
+      // F-20: Plot.price is never modified by booking creation.
 
       const pendingBookingReq = await tx.bookingRequest.findFirst({
         where: { plotId: plot.id, status: 'pending' },
@@ -1853,8 +1827,8 @@ export class CustomersService {
       const targetPlotStatus = PlotStatus.booked;
 
       await updatePlotStatus(tx, {
-        plotId: plot.id,
-        fromStatus: plot.status,
+        plotId: lockedPlot.id,
+        fromStatus: lockedPlot.status,
         toStatus: targetPlotStatus,
         changedBy: session.adminId || session.username,
         source: 'book',
@@ -1866,7 +1840,7 @@ export class CustomersService {
       });
 
       const updatedPlot = {
-        ...plot,
+        ...lockedPlot,
         status: targetPlotStatus,
         currentOwnerId: customer.id,
         lockedBy: null,
@@ -2135,36 +2109,36 @@ export class CustomersService {
         passwordHash = preHashedPassword;
       }
 
-      effectivePrice = Number(plot.price);
-      const canSetPrice =
-        session.role === 'super_admin' ||
-        (((Boolean(session.permissions?.can_book) && Boolean(session.permissions?.can_reserve) && Boolean(session.permissions?.can_view_master_plan)) ||
-          (Boolean(session.permissions?.can_create_customer) && Boolean(session.permissions?.can_view_customers))) &&
-          Array.isArray(session.assignedBlocks) &&
-          session.assignedBlocks.includes(plot.blockId));
-
-      const candidatePrice = (dto.plotPrice !== undefined && dto.plotPrice !== null)
-        ? Number(dto.plotPrice)
-        : (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null)
-          ? Number(dto.installmentPlan.totalPayment)
-          : undefined;
-
-      if (candidatePrice !== undefined) {
-        const parsedPrice = Number(candidatePrice);
+      // F-20: Plot.price is server-authoritative. Validates candidate price against master plot price.
+      if (dto.plotPrice !== undefined && dto.plotPrice !== null) {
+        const parsedPrice = Number(dto.plotPrice);
         if (isNaN(parsedPrice) || parsedPrice <= 0) {
           throw new BadRequestException({
             error: 'INVALID_PLOT_PRICE',
             message: 'Total Payment (Plot Price) must be a valid positive amount greater than zero.',
           });
         }
-        if (!canSetPrice) {
-          throw new ForbiddenException({
-            error: 'FORBIDDEN',
-            message: 'You do not have permission to set plot price in this block.',
+        if (parsedPrice !== Number(plot.price)) {
+          throw new BadRequestException({
+            error: 'PRICE_MISMATCH',
+            message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
           });
         }
-        effectivePrice = parsedPrice;
       }
+
+      if (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null) {
+        const parsedPlanTotal = Number(dto.installmentPlan.totalPayment);
+        if (parsedPlanTotal !== Number(plot.price)) {
+          throw new BadRequestException({
+            error: 'PRICE_MISMATCH',
+            message: `Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+          });
+        }
+      }
+
+      effectivePrice = Number(plot.price);
+      const priceTypedOnThisSave = dto.plotPrice !== undefined && dto.plotPrice !== null;
+      const isPriceChanged = false;
 
       if (effectivePrice <= 0 || effectivePrice % 10 !== 0 || !Number.isInteger(effectivePrice)) {
         throw new BadRequestException({
@@ -2173,36 +2147,10 @@ export class CustomersService {
         });
       }
 
-      // If plot money is already paid, do not change the price
-      const hasPaidPlotMoney = await tx.paymentRecord.findFirst({
-        where: {
-          bookingId: booking.id,
-          paidAmount: { gt: 0 },
-          feeType: { in: [FeeType.plot_installment, FeeType.plot_downpayment, FeeType.plot_one_time, FeeType.plot_biannual, FeeType.plot_possession] },
-        },
-        select: { id: true },
-      });
-      if (hasPaidPlotMoney && effectivePrice !== Number(plot.price)) {
-        throw new BadRequestException({
-          error: 'CANNOT_MODIFY_PRICE_WITH_PAID_RECORDS',
-          message: 'Cannot change price because plot money has already been paid.',
-        });
-      }
-
       const pType = dto.paymentType === 'one_time' ? PaymentType.one_time : PaymentType.installment;
       const bookingDate = booking.bookingDate || now;
 
-      // 0. Save that number onto the plot in the same save, before the schedule is built
-      const priceTypedOnThisSave = dto.plotPrice !== undefined && dto.plotPrice !== null && Number(dto.plotPrice) > 0;
-      const isPriceChanged = effectivePrice !== Number(plot.price);
-
-      if (priceTypedOnThisSave || isPriceChanged) {
-        await tx.plot.update({
-          where: { id: plot.id },
-          data: { price: effectivePrice },
-        });
-        plot.price = effectivePrice as any;
-      }
+      // F-20: Plot.price is immutable during registration completion.
 
       // Build the installment plan, the downpayment, and schedule from that saved price
       const {
@@ -2887,35 +2835,34 @@ export class CustomersService {
     }
 
     let effectivePrice = Number(plot.price);
-    const canSetPrice =
-      session.role === 'super_admin' ||
-      (((Boolean(session.permissions?.can_book) && Boolean(session.permissions?.can_reserve) && Boolean(session.permissions?.can_view_master_plan)) ||
-        (Boolean(session.permissions?.can_create_customer) && Boolean(session.permissions?.can_view_customers))) &&
-        Array.isArray(session.assignedBlocks) &&
-        session.assignedBlocks.includes(plot.blockId));
-
-    const candidatePrice = (dto.plotPrice !== undefined && dto.plotPrice !== null)
-      ? Number(dto.plotPrice)
-      : (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null)
-        ? Number(dto.installmentPlan.totalPayment)
-        : undefined;
-
-    if (candidatePrice !== undefined) {
-      const parsedPrice = Number(candidatePrice);
+    // F-20: Plot.price is server-authoritative.
+    if (dto.plotPrice !== undefined && dto.plotPrice !== null) {
+      const parsedPrice = Number(dto.plotPrice);
       if (isNaN(parsedPrice) || parsedPrice <= 0) {
         throw new BadRequestException({
           error: 'INVALID_PLOT_PRICE',
           message: 'Total Payment (Plot Price) must be a valid positive amount greater than zero.',
         });
       }
-      if (!canSetPrice) {
-        throw new ForbiddenException({
-          error: 'FORBIDDEN',
-          message: 'You do not have permission to set plot price in this block.',
+      if (parsedPrice !== Number(plot.price)) {
+        throw new BadRequestException({
+          error: 'PRICE_MISMATCH',
+          message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
         });
       }
-      effectivePrice = parsedPrice;
     }
+
+    if (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null) {
+      const parsedPlanTotal = Number(dto.installmentPlan.totalPayment);
+      if (parsedPlanTotal !== Number(plot.price)) {
+        throw new BadRequestException({
+          error: 'PRICE_MISMATCH',
+          message: `Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+        });
+      }
+    }
+
+    effectivePrice = Number(plot.price);
 
     if (effectivePrice <= 0 || effectivePrice % 10 !== 0 || !Number.isInteger(effectivePrice)) {
       throw new BadRequestException({
@@ -2939,32 +2886,12 @@ export class CustomersService {
     const pType = dto.paymentType === 'one_time' ? PaymentType.one_time : PaymentType.installment;
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
-      // 0. Save that number onto the plot in the same save, before the schedule is built
-      if (effectivePrice !== Number(plot.price)) {
-        const existingPlotBills = await tx.paymentRecord.findMany({
-          where: {
-            booking: { plotId: plot.id },
-          },
-          select: {
-            id: true,
-            paidAmount: true,
-            status: true,
-          },
-        });
-        const hasPaidBill = existingPlotBills.some((b) => Number(b.paidAmount) > 0 || b.status === PaymentStatus.paid);
-        if (hasPaidBill) {
-          throw new BadRequestException({
-            error: 'PRICE_CHANGE_FORBIDDEN',
-            message: 'Cannot change plot price because payments have already been recorded against this plot.',
-          });
-        }
+      // 0. Concurrency Hardening (F-22): Acquire exclusive row lock on target Plot and assert availability
+      const lockedPlot = await assertPlotAvailableAndLock(tx, dto.plotId, {
+        sourceReservationId: dto.reservationId,
+      });
 
-        await tx.plot.update({
-          where: { id: plot.id },
-          data: { price: effectivePrice },
-        });
-        plot.price = effectivePrice as any;
-      }
+      // F-20: Plot.price is immutable during customer booking creation.
 
       const {
         installmentPlanData,
@@ -2996,7 +2923,7 @@ export class CustomersService {
         data: {
           id: bookingId,
           customerId: customer.id,
-          plotId: plot.id,
+          plotId: lockedPlot.id,
           paymentType: pType,
           status: 'completed',
           registrationStatus: 'complete',
@@ -3012,8 +2939,8 @@ export class CustomersService {
       const targetPlotStatus = pType === PaymentType.one_time ? PlotStatus.allotted : PlotStatus.booked;
 
       await updatePlotStatus(tx, {
-        plotId: plot.id,
-        fromStatus: plot.status,
+        plotId: lockedPlot.id,
+        fromStatus: lockedPlot.status,
         toStatus: targetPlotStatus,
         changedBy: session.adminId || session.username,
         source: pType === PaymentType.one_time ? 'allot' : 'book',
@@ -3025,7 +2952,7 @@ export class CustomersService {
       });
 
       const updatedPlot = {
-        ...plot,
+        ...lockedPlot,
         price: effectivePrice,
         status: targetPlotStatus,
         currentOwnerId: customer.id,
@@ -3280,36 +3207,34 @@ export class CustomersService {
 
     const plot = await this.getPlotWithScopeCheck(dto.plotId, session, dto.reservationId);
 
-    let effectivePrice = Number(plot.price);
-    const canSetPrice =
-      session.role === 'super_admin' ||
-      (((Boolean(session.permissions?.can_book) && Boolean(session.permissions?.can_reserve) && Boolean(session.permissions?.can_view_master_plan)) ||
-        (Boolean(session.permissions?.can_create_customer) && Boolean(session.permissions?.can_view_customers))) &&
-        Array.isArray(session.assignedBlocks) &&
-        session.assignedBlocks.includes(plot.blockId));
-
-    const candidatePrice = (dto.plotPrice !== undefined && dto.plotPrice !== null)
-      ? Number(dto.plotPrice)
-      : (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null)
-        ? Number(dto.installmentPlan.totalPayment)
-        : undefined;
-
-    if (candidatePrice !== undefined) {
-      const parsedPrice = Number(candidatePrice);
+    // F-20: Plot.price is server-authoritative.
+    if (dto.plotPrice !== undefined && dto.plotPrice !== null) {
+      const parsedPrice = Number(dto.plotPrice);
       if (isNaN(parsedPrice) || parsedPrice <= 0) {
         throw new BadRequestException({
           error: 'INVALID_PLOT_PRICE',
           message: 'Total Payment (Plot Price) must be a valid positive amount greater than zero.',
         });
       }
-      if (!canSetPrice) {
-        throw new ForbiddenException({
-          error: 'FORBIDDEN',
-          message: 'You do not have permission to set plot price in this block.',
+      if (parsedPrice !== Number(plot.price)) {
+        throw new BadRequestException({
+          error: 'PRICE_MISMATCH',
+          message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
         });
       }
-      effectivePrice = parsedPrice;
     }
+
+    if (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null) {
+      const parsedPlanTotal = Number(dto.installmentPlan.totalPayment);
+      if (parsedPlanTotal !== Number(plot.price)) {
+        throw new BadRequestException({
+          error: 'PRICE_MISMATCH',
+          message: `Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+        });
+      }
+    }
+
+    const effectivePrice = Number(plot.price);
 
     if (effectivePrice <= 0 || effectivePrice % 10 !== 0 || !Number.isInteger(effectivePrice)) {
       throw new BadRequestException({
@@ -3334,6 +3259,11 @@ export class CustomersService {
     const pType = dto.paymentType === 'one_time' ? PaymentType.one_time : PaymentType.installment;
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
+      // 0. Concurrency Hardening (F-22): Acquire exclusive row lock on target Plot and assert availability
+      const lockedPlot = await assertPlotAvailableAndLock(tx, dto.plotId, {
+        sourceReservationId: dto.reservationId,
+      });
+
       // Update customer profile details if provided
       const customerUpdateData: any = {};
       if (dto.fatherOrHusbandName?.trim()) {
@@ -3364,32 +3294,7 @@ export class CustomersService {
         });
       }
 
-      // 0. Save that number onto the plot in the same save, before the schedule is built
-      if (effectivePrice !== Number(plot.price)) {
-        const existingPlotBills = await tx.paymentRecord.findMany({
-          where: {
-            booking: { plotId: plot.id },
-          },
-          select: {
-            id: true,
-            paidAmount: true,
-            status: true,
-          },
-        });
-        const hasPaidBill = existingPlotBills.some((b) => Number(b.paidAmount) > 0 || b.status === PaymentStatus.paid);
-        if (hasPaidBill) {
-          throw new BadRequestException({
-            error: 'PRICE_CHANGE_FORBIDDEN',
-            message: 'Cannot change plot price because payments have already been recorded against this plot.',
-          });
-        }
-
-        await tx.plot.update({
-          where: { id: plot.id },
-          data: { price: effectivePrice },
-        });
-        plot.price = effectivePrice as any;
-      }
+      // F-20: Plot.price is immutable during booking creation.
 
       const {
         installmentPlanData,
@@ -3401,7 +3306,7 @@ export class CustomersService {
         data: {
           id: bookingId,
           customerId: customer.id,
-          plotId: plot.id,
+          plotId: lockedPlot.id,
           paymentType: pType,
           status: 'completed',
           registrationStatus: 'complete',
@@ -3417,8 +3322,8 @@ export class CustomersService {
       const targetPlotStatus = pType === PaymentType.one_time ? PlotStatus.allotted : PlotStatus.booked;
 
       await updatePlotStatus(tx, {
-        plotId: plot.id,
-        fromStatus: plot.status,
+        plotId: lockedPlot.id,
+        fromStatus: lockedPlot.status,
         toStatus: targetPlotStatus,
         changedBy: session.adminId || session.username,
         source: pType === PaymentType.one_time ? 'allot' : 'book',
@@ -3430,7 +3335,7 @@ export class CustomersService {
       });
 
       const updatedPlot = {
-        ...plot,
+        ...lockedPlot,
         price: effectivePrice,
         status: targetPlotStatus,
         currentOwnerId: customer.id,
@@ -4952,24 +4857,35 @@ export class CustomersService {
         });
       }
 
-      let effectivePrice = Number(plot.price);
-      const candidatePrice = (dto.plotPrice !== undefined && dto.plotPrice !== null)
-        ? Number(dto.plotPrice)
-        : (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null)
-          ? Number(dto.installmentPlan.totalPayment)
-          : undefined;
-
-      const priceTypedOnThisSave = candidatePrice !== undefined && candidatePrice > 0;
-      if (candidatePrice !== undefined) {
-        const parsedPrice = Number(candidatePrice);
+      // F-20: Plot.price is server-authoritative.
+      if (dto.plotPrice !== undefined && dto.plotPrice !== null) {
+        const parsedPrice = Number(dto.plotPrice);
         if (isNaN(parsedPrice) || parsedPrice <= 0) {
           throw new BadRequestException({
             error: 'INVALID_PLOT_PRICE',
             message: 'Plot price must be a valid positive amount greater than zero.',
           });
         }
-        effectivePrice = parsedPrice;
+        if (parsedPrice !== Number(plot.price)) {
+          throw new BadRequestException({
+            error: 'PRICE_MISMATCH',
+            message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+          });
+        }
       }
+
+      if (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null) {
+        const parsedPlanTotal = Number(dto.installmentPlan.totalPayment);
+        if (parsedPlanTotal !== Number(plot.price)) {
+          throw new BadRequestException({
+            error: 'PRICE_MISMATCH',
+            message: `Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+          });
+        }
+      }
+
+      const effectivePrice = Number(plot.price);
+      const priceTypedOnThisSave = false;
 
       if (effectivePrice <= 0 || effectivePrice % 10 !== 0 || !Number.isInteger(effectivePrice)) {
         throw new BadRequestException({
@@ -4978,43 +4894,11 @@ export class CustomersService {
         });
       }
 
-      // If plot money is already paid, do not change the price
-      const hasPaidPlotMoney = (booking.payments || []).some(
-        (p: any) =>
-          Number(p.paidAmount) > 0 &&
-          ['plot_downpayment', 'plot_installment', 'plot_biannual', 'plot_possession', 'plot_one_time'].includes(p.feeType),
-      );
-      if (hasPaidPlotMoney && effectivePrice !== Number(plot.price)) {
-        throw new BadRequestException({
-          error: 'CANNOT_MODIFY_PRICE_WITH_PAID_RECORDS',
-          message: 'Cannot change price because plot money has already been paid.',
-        });
-      }
-
       const existingPlotBills = (booking.payments || []).filter((p: any) =>
         ['plot_installment', 'plot_one_time', 'plot_downpayment', 'plot_biannual', 'plot_possession'].includes(p.feeType),
       );
 
-      if (existingPlotBills.length > 0 && !priceTypedOnThisSave) {
-        const hasInstallments = existingPlotBills.some((p: any) =>
-          ['plot_installment', 'plot_one_time', 'plot_biannual', 'plot_possession'].includes(p.feeType)
-        );
-        if (hasInstallments) {
-          throw new BadRequestException({
-            error: 'BILLS_ALREADY_EXIST',
-            message: 'This plot already has an active payment plan and bills generated.',
-          });
-        }
-      }
-
-      // Save that number onto the plot in the same save, before the schedule is built
-      if (effectivePrice !== Number(plot.price)) {
-        await tx.plot.update({
-          where: { id: plot.id },
-          data: { price: effectivePrice },
-        });
-        plot.price = effectivePrice as any;
-      }
+      // F-20: Plot.price is immutable during plan updates.
 
       // Delete only unpaid plot bills (paid bills stay as they are)
       if (priceTypedOnThisSave || existingPlotBills.length > 0) {

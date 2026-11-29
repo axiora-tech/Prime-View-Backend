@@ -12,7 +12,9 @@
     "start:prod": "node dist/main.js",
     "seed:prod": "ts-node prisma/seed-production.ts",
     "test": "ts-node --transpile-only test/rate-limiter.test.ts",
-    "test:turnstile": "ts-node --transpile-only test/turnstile-verification.test.ts"
+    "test:turnstile": "ts-node --transpile-only test/turnstile-verification.test.ts",
+    "test:f20-f21": "ts-node --transpile-only test/f20-f21-pricing-and-approval.test.ts",
+    "test:f22": "ts-node --transpile-only test/f22-atomic-plot-concurrency.test.ts"
   },
   "keywords": [],
   "author": "",

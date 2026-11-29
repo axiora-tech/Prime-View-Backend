@@ -326,6 +326,7 @@ model Booking {
 
   @@index([customerId])
   @@index([bookingDate])
+  // F-22: PostgreSQL partial unique index "unique_active_booking_per_plot" on ("plotId") WHERE status NOT IN ('cancelled', 'void', 'rejected')
   @@index([plotId])
 }
 
@@ -556,6 +557,9 @@ model BookingRequest {
   initialPaymentType  String?
   receiptFileUrl      String?
   price               Decimal      @db.Decimal(14, 2)
+  officialPriceAtSubmission Decimal?     @db.Decimal(14, 2)
+  proposedPrice           Decimal?     @db.Decimal(14, 2)
+  priceChangeReason        String?
   matchedCustomerId   String?
   matchedCustomer     Customer?    @relation(fields: [matchedCustomerId], references: [id], onDelete: SetNull)
   sourceReservationId String?

@@ -2875,7 +2875,26 @@ export class ReceiptsService {
    * Uses privileged Prisma (DB owner / no RLS session) — same path as login.
    */
   async publicVerifySlip(slipNumber: string) {
-    const cleanSlipNumber = (slipNumber || '').trim().replace(/[.,;:/\\]+$/, '');
+    const rawSlip = (slipNumber || '').trim();
+    // Strip trailing punctuation often added by chat links or OCR
+    const cleanSlipNumber = rawSlip.replace(/[.,;:/\\]+$/, '').trim();
+
+    if (!cleanSlipNumber || cleanSlipNumber.length < 1 || cleanSlipNumber.length > 64) {
+      return { exists: false, status: 'not_found' };
+    }
+
+    // Reject SQL wildcard enumeration characters (%)
+    // In SQL ILIKE, '%' matches any sequence of characters and must never be permitted as a public search wildcard
+    if (cleanSlipNumber.includes('%')) {
+      return { exists: false, status: 'not_found' };
+    }
+
+    // Allowed characters: Alphanumeric, hyphen, underscore, slash, dot, hash, and space (matching VALID_CUSTOM_SLIP_REGEX)
+    // Characters outside this set (such as quotes, null bytes, brackets, angle brackets) are invalid
+    if (!/^[A-Za-z0-9\-_./# ]+$/.test(cleanSlipNumber)) {
+      return { exists: false, status: 'not_found' };
+    }
+
     const verifiedData = await this.prisma.withScopedSession(
       { role: 'super_admin' },
       async (tx) => {
@@ -2915,54 +2934,40 @@ export class ReceiptsService {
           },
         };
 
-        let receipt = await tx.receiptSubmission.findUnique({
-          where: { slipNumber: cleanSlipNumber },
-          select: publicVerifyReceiptSelect,
-        });
+        // 1. Strict case-insensitive exact matching for ReceiptSubmission
+        // We use raw SQL with strictly parameterized equality LOWER("slipNumber") = LOWER($1)
+        // This guarantees PostgreSQL evaluates exact string equality (=), completely eliminating
+        // the single-character wildcard (_) and multi-character wildcard (%) expansions that occur with Prisma ILIKE.
+        const submissionMatches = await tx.$queryRaw<{ id: string }[]>`
+          SELECT "id"
+          FROM "ReceiptSubmission"
+          WHERE LOWER("slipNumber") = LOWER(${cleanSlipNumber})
+             OR "verificationToken" = ${cleanSlipNumber}
+          LIMIT 1
+        `;
 
-        if (!receipt && cleanSlipNumber.toUpperCase() !== cleanSlipNumber) {
+        let receipt: any = null;
+        if (submissionMatches && submissionMatches.length > 0) {
           receipt = await tx.receiptSubmission.findUnique({
-            where: { slipNumber: cleanSlipNumber.toUpperCase() },
+            where: { id: submissionMatches[0].id },
             select: publicVerifyReceiptSelect,
           });
         }
 
+        // 2. Strict case-insensitive exact matching for standalone ManualReceipt
+        let manual: any = null;
         if (!receipt) {
-          receipt = await tx.receiptSubmission.findFirst({
-            where: { slipNumber: { equals: cleanSlipNumber, mode: 'insensitive' } },
-            select: publicVerifyReceiptSelect,
-          });
-        }
+          const manualMatches = await tx.$queryRaw<{ id: string }[]>`
+            SELECT "id"
+            FROM "ManualReceipt"
+            WHERE LOWER("slipNumber") = LOWER(${cleanSlipNumber})
+               OR "verificationToken" = ${cleanSlipNumber}
+            LIMIT 1
+          `;
 
-        // Support lookup by verificationToken (for scanned QR targets)
-        if (!receipt) {
-          receipt = await tx.receiptSubmission.findUnique({
-            where: { verificationToken: cleanSlipNumber },
-            select: publicVerifyReceiptSelect,
-          });
-        }
-
-        if (!receipt) {
-          // Fallback lookup in standalone ManualReceipt
-          let manual = await tx.manualReceipt.findUnique({
-            where: { slipNumber: cleanSlipNumber },
-          });
-
-          if (!manual && cleanSlipNumber.toUpperCase() !== cleanSlipNumber) {
+          if (manualMatches && manualMatches.length > 0) {
             manual = await tx.manualReceipt.findUnique({
-              where: { slipNumber: cleanSlipNumber.toUpperCase() },
-            });
-          }
-
-          if (!manual) {
-            manual = await tx.manualReceipt.findFirst({
-              where: { slipNumber: { equals: cleanSlipNumber, mode: 'insensitive' } },
-            });
-          }
-
-          if (!manual) {
-            manual = await tx.manualReceipt.findUnique({
-              where: { verificationToken: cleanSlipNumber },
+              where: { id: manualMatches[0].id },
             });
           }
 
@@ -3034,32 +3039,9 @@ export class ReceiptsService {
             exists: true,
             status: 'verified',
             slipNumber: manual.slipNumber,
-            memberDisplayName: manual.memberName,
-            customerName: manual.memberName,
-            cnic: maskedCnic,
-            membershipNo: manual.membershipNumber ?? null,
-            plotNumber: manual.plotNumber ?? null,
-            blockName: manual.blockName ?? null,
-            plotSize: manual.plotSize ?? null,
-            plotCategory: manual.plotType ?? null,
-            category: manual.paymentCategory === 'Other' && manual.otherCategoryLabel
-              ? `Other: ${manual.otherCategoryLabel}`
-              : manual.paymentCategory,
-            paymentMode: manual.paymentMode ?? null,
-            bankName: manual.bankName ?? null,
-            depositoryBank: manual.bankName ?? null,
-            transactionReference: manual.transactionReference ?? null,
-            transactionRef: manual.transactionReference ?? null,
-            depositDate: manual.depositDate
-              ? (manual.depositDate instanceof Date ? manual.depositDate.toISOString().split('T')[0] : String(manual.depositDate).split('T')[0])
-              : null,
-            amount: manual.amount,
             paymentDate,
-            issuer: stripRoleFromOfficerName(manual.issuedByName) || null,
-            securityHash: manual.securityHash || null,
-            securityHashDisplay: manual.integrityHash ? manual.integrityHash.substring(0, 16) : manual.securityHash,
-            hashKeyVersion: manual.hashKeyVersion,
             receiptType: 'manual',
+            verificationBadge: 'GENUINE & VERIFIED',
           };
         }
 
@@ -3194,88 +3176,18 @@ export class ReceiptsService {
           inferredPaymentMode = 'Cheque';
         }
 
-        const isSigned = receipt.hashKeyVersion !== null && receipt.hashKeyVersion !== undefined;
-
-        if (isSigned) {
-          const rawCnic = receipt.cnicLast4Snapshot || '';
-          const cnicDigits = rawCnic.replace(/\D/g, '');
-          const maskedCnic = cnicDigits.length >= 4
-            ? `***********${cnicDigits.slice(-4)}`
-            : (rawCnic ? `***********${rawCnic}` : null);
-
-          const paymentDateVal = receipt.paymentDateSnapshot;
-          const paymentDate = paymentDateVal
-            ? (paymentDateVal instanceof Date ? paymentDateVal.toISOString().split('T')[0] : String(paymentDateVal).split('T')[0])
-            : null;
-
-          return {
-            exists: true,
-            status: receipt.status,
-            slipNumber: receipt.slipNumber,
-            memberDisplayName: receipt.memberNameSnapshot || null,
-            cnic: maskedCnic,
-            membershipNo: receipt.membershipNumberSnapshot ?? null,
-            plotNumber: receipt.plotNumberSnapshot ?? null,
-            amount: receipt.amountSnapshot,
-            paymentDate,
-            paymentMode: inferredPaymentMode,
-            depositoryBank: receipt.depositoryBank || null,
-            bankName: receipt.depositoryBank || null,
-            transactionRef: receipt.transactionRef || null,
-            transactionReference: receipt.transactionRef || null,
-            depositDate: paymentDate,
-            issuer: stripRoleFromOfficerName(receipt.issuedByNameSnapshot) || null,
-            securityHashDisplay: receipt.integrityHash ? receipt.integrityHash.substring(0, 16) : null,
-            hashKeyVersion: receipt.hashKeyVersion,
-          };
-        }
-
-        const rawCnic = receipt.customer?.cnic || '';
-        const cnicDigits = rawCnic.replace(/\D/g, '');
-        const maskedCnic = cnicDigits.length >= 4
-          ? `***********${cnicDigits.slice(-4)}`
-          : (rawCnic ? '***********' : null);
-
-        const memberDisplayName = receipt.customer?.fullName || 'Valued Member';
-        const paymentDateVal = receipt.paymentDate;
+        const paymentDateVal = receipt.paymentDateSnapshot || receipt.paymentDate;
         const paymentDate = paymentDateVal
           ? (paymentDateVal instanceof Date ? paymentDateVal.toISOString().split('T')[0] : String(paymentDateVal).split('T')[0])
           : null;
-
-        let paymentDetails = isOneTime
-          ? 'Payment: full upfront / one-time'
-          : (installmentNumber !== null ? `Monthly installment #${installmentNumber}` : 'Monthly installment');
-
-        if (feeType === 'plot_biannual' || String(feeType || '').toLowerCase().includes('biannual')) {
-          paymentDetails = `Bi-Annual #${installmentNumber ?? 1}`;
-        }
 
         return {
           exists: true,
           status: receipt.status,
           slipNumber: receipt.slipNumber,
-          memberDisplayName,
-          customerName: memberDisplayName,
-          cnic: maskedCnic,
-          membershipNo: receipt.customer?.membershipNo || null,
-          plotNumber: booking?.plot?.plotNumber || null,
-          blockName: booking?.plot?.block?.name || null,
-          plotSize: booking?.plot?.size || null,
-          plotCategory: booking?.plot?.category || null,
-          paymentType: booking?.paymentType || null,
-          installmentLabel: paymentDetails,
-          amount: receipt.amount,
           paymentDate,
-          paymentMode: inferredPaymentMode,
-          depositoryBank: receipt.depositoryBank || null,
-          bankName: receipt.depositoryBank || null,
-          transactionRef: receipt.transactionRef || null,
-          transactionReference: receipt.transactionRef || null,
-          depositDate: paymentDate,
-          securityHash: receipt.securityHash || null,
-          securityHashDisplay: receipt.securityHash || null,
-          hashKeyVersion: null,
-          verifiedAt: receipt.verifiedAt ? (receipt.verifiedAt instanceof Date ? receipt.verifiedAt.toISOString().split('T')[0] : String(receipt.verifiedAt).split('T')[0]) : null,
+          receiptType: 'standard',
+          verificationBadge: 'GENUINE & VERIFIED',
         };
       }
     );

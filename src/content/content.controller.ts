@@ -9,6 +9,7 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  BadRequestException,
 } from '@nestjs/common';
 import { ContentService } from './content.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -26,12 +27,39 @@ export class ContentController {
   @Get()
   @Public()
   async getContentBlocks(
-    @Query('section') section?: 'plans' | 'events',
+    @Query('section') section?: string,
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
     @CurrentSession() session?: any,
   ) {
-    return this.contentService.getContentBlocks(section, session, { page, pageSize });
+    if (section && section !== 'plans' && section !== 'events') {
+      throw new BadRequestException({
+        error: 'INVALID_SECTION',
+        message: 'Section must be either "plans" or "events".',
+      });
+    }
+
+    if (page !== undefined && page !== null && String(page).trim() !== '') {
+      const parsedPage = Number(page);
+      if (!Number.isInteger(parsedPage) || parsedPage < 1 || parsedPage > 10000) {
+        throw new BadRequestException({
+          error: 'INVALID_PAGE',
+          message: 'Page must be a valid positive integer between 1 and 10000.',
+        });
+      }
+    }
+
+    if (pageSize !== undefined && pageSize !== null && String(pageSize).trim() !== '') {
+      const parsedPageSize = Number(pageSize);
+      if (!Number.isInteger(parsedPageSize) || parsedPageSize < 1 || parsedPageSize > 100) {
+        throw new BadRequestException({
+          error: 'INVALID_PAGE_SIZE',
+          message: 'Page size must be a valid positive integer between 1 and 100.',
+        });
+      }
+    }
+
+    return this.contentService.getContentBlocks(section as any, session, { page, pageSize });
   }
 
 

@@ -812,6 +812,21 @@ export class PlotsService {
         });
       }
 
+      // Defense in depth (F-22): Verify no active Booking record exists for this plot
+      const existingActiveBooking = await tx.booking.findFirst({
+        where: {
+          plotId: plot.id,
+          status: { notIn: ['cancelled', 'void', 'rejected'] },
+        },
+        select: { id: true },
+      });
+      if (existingActiveBooking) {
+        throw new ConflictException({
+          error: 'ALREADY_BOOKED',
+          message: `Plot is already booked (${existingActiveBooking.id})`,
+        });
+      }
+
       if (dto.reservationId) {
         const targetRes = await tx.reservation.findUnique({
           where: { id: dto.reservationId },
@@ -1027,6 +1042,20 @@ export class PlotsService {
 
       // 4. Compute Installment Plan & Validation
       const plotPriceNum = Number(plot.price);
+
+      // F-20: Master Plot.price is strictly authoritative. Any mismatched client price is rejected.
+      if (dto.salePrice !== undefined && dto.salePrice !== null && Number(dto.salePrice) !== plotPriceNum) {
+        throw new BadRequestException({
+          error: 'PRICE_MISMATCH',
+          message: `Supplied salePrice (PKR ${Number(dto.salePrice).toLocaleString()}) does not match authoritative master plot price (PKR ${plotPriceNum.toLocaleString()}).`,
+        });
+      }
+      if (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null && Number(dto.installmentPlan.totalPayment) !== plotPriceNum) {
+        throw new BadRequestException({
+          error: 'PRICE_MISMATCH',
+          message: `Installment plan total payment (PKR ${Number(dto.installmentPlan.totalPayment).toLocaleString()}) does not match authoritative master plot price (PKR ${plotPriceNum.toLocaleString()}).`,
+        });
+      }
 
       let installmentPlanData: any = null;
       let schedule: any[] = [];
@@ -1736,16 +1765,11 @@ export class PlotsService {
         });
       }
 
-      const isSuper = session.role === 'super_admin';
-      const isAuthorizedSubAdmin =
-        Boolean(session.permissions?.can_book) &&
-        Array.isArray(session.assignedBlocks) &&
-        session.assignedBlocks.includes(plot.blockId);
-
-      if (!isSuper && !isAuthorizedSubAdmin) {
+      // F-20: Master plot pricing management is strictly reserved for Super Administrators.
+      if (session.role !== 'super_admin') {
         throw new ForbiddenException({
-          error: 'FORBIDDEN',
-          message: 'Plot pricing adjustments require Super Admin or Sub-Admin with Book Plots permission in this block.',
+          error: 'SUPER_ADMIN_REQUIRED',
+          message: 'Only Super Administrators can adjust master plot pricing directly.',
         });
       }
 

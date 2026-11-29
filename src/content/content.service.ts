@@ -78,12 +78,14 @@ export class ContentService {
     }
 
     const where: any = {};
-    if (section) {
+    if (section && (section === 'plans' || section === 'events')) {
       where.section = section as ContentSection;
     }
 
-    const page = Math.max(1, parseInt(query?.page || '1', 10));
-    const pageSize = 10;
+    const rawPage = parseInt(query?.page || '1', 10);
+    const page = (!isNaN(rawPage) && rawPage >= 1 && rawPage <= 10000) ? rawPage : 1;
+    const rawPageSize = parseInt(query?.pageSize || '10', 10);
+    const pageSize = (!isNaN(rawPageSize) && rawPageSize >= 1 && rawPageSize <= 100) ? rawPageSize : 10;
     const skip = (page - 1) * pageSize;
 
     let blocks;

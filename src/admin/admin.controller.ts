@@ -10,7 +10,9 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  Res,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { AdminService } from './admin.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PermissionScopeGuard } from '../auth/guards/permission-scope.guard';
@@ -45,6 +47,7 @@ export class AdminController {
   @Get('audit')
   async getAuditLogs(
     @CurrentSession() session: any,
+    @Res({ passthrough: true }) res?: Response,
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
     @Query('search') search?: string,
@@ -54,6 +57,11 @@ export class AdminController {
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
   ) {
+    if (res && typeof res.setHeader === 'function') {
+      res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    }
     return this.adminService.getAuditLogs(session, { page, pageSize, search, actorId, entityType, action, startDate, endDate });
   }
 
@@ -104,7 +112,15 @@ export class AdminController {
   }
 
   @Get('profile')
-  async getProfile(@CurrentSession() session: any) {
+  async getProfile(
+    @CurrentSession() session: any,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    if (res && typeof res.setHeader === 'function') {
+      res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    }
     return this.adminService.getProfile(session);
   }
 

@@ -51,6 +51,10 @@ export class CreateBookingRequestDto {
 
   @IsString()
   @IsOptional()
+  priceChangeReason?: string;
+
+  @IsString()
+  @IsOptional()
   matchedCustomerId?: string;
 
   @IsString()

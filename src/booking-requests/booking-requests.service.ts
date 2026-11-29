@@ -11,6 +11,7 @@ import { PlotStatus, ReservationStatus, PaymentType, FeeType, PaymentStatus, Doc
 import { CreateBookingRequestDto } from './dto/create-booking-request.dto';
 import { RejectBookingRequestDto } from './dto/reject-booking-request.dto';
 import { updatePlotStatus } from '../plots/update-plot-status';
+import { assertPlotAvailableAndLock } from '../plots/concurrency-guard';
 
 @Injectable()
 export class BookingRequestsService {
@@ -67,6 +68,16 @@ export class BookingRequestsService {
 
       if (!plot) {
         throw new NotFoundException({ error: 'PLOT_NOT_FOUND', message: 'Plot not found.' });
+      }
+
+      // F-21: Mandatory justification reason whenever proposed price differs from master plot price (higher or lower)
+      if (Number(plot.price) > 0 && priceNum !== Number(plot.price)) {
+        if (!dto.priceChangeReason || !dto.priceChangeReason.trim()) {
+          throw new BadRequestException({
+            error: 'PRICE_CHANGE_REASON_REQUIRED',
+            message: 'A justification reason is required whenever the proposed booking price differs from the official society price.',
+          });
+        }
       }
 
       if (plot.isAdjustment) {
@@ -181,6 +192,9 @@ export class BookingRequestsService {
           initialPaymentType: dto.initialPaymentType ? dto.initialPaymentType.trim() : null,
           receiptFileUrl: dto.receiptFileUrl ? dto.receiptFileUrl.trim() : dto.receiptStorageKey ? dto.receiptStorageKey.trim() : null,
           price: priceNum,
+          officialPriceAtSubmission: Number(plot.price),
+          proposedPrice: priceNum,
+          priceChangeReason: dto.priceChangeReason ? dto.priceChangeReason.trim() : null,
           matchedCustomerId: dto.matchedCustomerId || null,
           sourceReservationId: sourceResId,
           previousPlotStatus: plot.status,
@@ -188,7 +202,8 @@ export class BookingRequestsService {
         },
       });
 
-      // Write AuditEntry
+      // Write AuditEntry capturing submission price snapshot and proposal justification
+      const isPriceModified = priceNum !== Number(plot.price);
       await tx.auditEntry.create({
         data: {
           actorId: session.adminId || session.username,
@@ -197,7 +212,14 @@ export class BookingRequestsService {
           action: 'BOOKING_REQUEST_CREATED',
           entityType: 'booking_request',
           entityId: request.id,
-          details: `Booking request created for Plot ${plot.plotNumber} by ${session.fullName || session.username} (Price: PKR ${priceNum.toLocaleString()})`,
+          details: `Booking request created for Plot ${plot.plotNumber} by ${session.fullName || session.username} (Price: PKR ${priceNum.toLocaleString()}${isPriceModified ? ` vs Official: PKR ${Number(plot.price).toLocaleString()}` : ''}${dto.priceChangeReason ? ` | Reason: ${dto.priceChangeReason.trim()}` : ''})`,
+          oldValue: {
+            officialPriceAtSubmission: Number(plot.price),
+          },
+          newValue: {
+            proposedPrice: priceNum,
+            priceChangeReason: dto.priceChangeReason ? dto.priceChangeReason.trim() : null,
+          },
         },
       });
 
@@ -258,29 +280,80 @@ export class BookingRequestsService {
         });
       }
 
-      // Check if source reservation is still alive
-      const now = new Date();
-      let restoredStatus: PlotStatus = PlotStatus.available;
-      if (request.sourceReservationId) {
-        const res = await tx.reservation.findUnique({
-          where: { id: request.sourceReservationId },
-        });
-        if (res && res.status === ReservationStatus.active && res.validUntil > now) {
-          restoredStatus = PlotStatus.reserved;
-        }
+      // Concurrency & Active Booking Protection:
+      // Lock the Plot row exclusively before evaluating status change
+      let currentPlot: any = null;
+      if (typeof tx.$queryRaw === 'function') {
+        try {
+          const plotRows = await tx.$queryRaw<any[]>`
+            SELECT * FROM "Plot" WHERE id = ${request.plotId} FOR UPDATE;
+          `;
+          if (Array.isArray(plotRows) && plotRows.length > 0) {
+            currentPlot = plotRows[0];
+          }
+        } catch {}
+      }
+      if (!currentPlot && tx.plot) {
+        currentPlot = await tx.plot.findUnique({ where: { id: request.plotId } });
       }
 
-      // Release long lock
-      await tx.plot.update({
-        where: { id: request.plotId },
-        data: {
-          status: restoredStatus,
-          lockedBy: null,
-          lockedByName: null,
-          lockedAt: null,
-          lockReason: null,
-        },
-      });
+      // Check if the plot already has an active booking or is already booked/allotted
+      let activeBooking: any = null;
+      if (tx.booking && typeof tx.booking.findFirst === 'function') {
+        activeBooking = await tx.booking.findFirst({
+          where: {
+            plotId: request.plotId,
+            status: { notIn: ['cancelled', 'void', 'rejected'] },
+          },
+          select: { id: true },
+        });
+      }
+      const isAlreadyBooked =
+        (currentPlot && (currentPlot.status === PlotStatus.booked || currentPlot.status === PlotStatus.allotted)) ||
+        Boolean(activeBooking);
+
+      const now = new Date();
+      let restoredStatus: PlotStatus = currentPlot?.status || PlotStatus.available;
+
+      if (isAlreadyBooked) {
+        // Plot is already booked. DO NOT reset status to 'available' or 'reserved'!
+        // Only clear the booking request lock if it was held by this request.
+        restoredStatus = currentPlot?.status || PlotStatus.booked;
+        if (currentPlot && currentPlot.lockedBy === requestId) {
+          await tx.plot.update({
+            where: { id: request.plotId },
+            data: {
+              lockedBy: null,
+              lockedByName: null,
+              lockedAt: null,
+              lockReason: null,
+            },
+          });
+        }
+      } else {
+        // Plot has no active bookings; determine whether to restore to 'reserved' or 'available'
+        restoredStatus = PlotStatus.available;
+        if (request.sourceReservationId) {
+          const res = await tx.reservation.findUnique({
+            where: { id: request.sourceReservationId },
+          });
+          if (res && res.status === ReservationStatus.active && res.validUntil > now) {
+            restoredStatus = PlotStatus.reserved;
+          }
+        }
+
+        // Release long lock and update status
+        await tx.plot.update({
+          where: { id: request.plotId },
+          data: {
+            status: restoredStatus,
+            lockedBy: null,
+            lockedByName: null,
+            lockedAt: null,
+            lockReason: null,
+          },
+        });
+      }
 
       // Update request status
       const updatedReq = await tx.bookingRequest.update({
@@ -368,28 +441,80 @@ export class BookingRequestsService {
         });
       }
 
-      const now = new Date();
-      let restoredStatus: PlotStatus = PlotStatus.available;
-      if (request.sourceReservationId) {
-        const res = await tx.reservation.findUnique({
-          where: { id: request.sourceReservationId },
-        });
-        if (res && res.status === ReservationStatus.active && res.validUntil > now) {
-          restoredStatus = PlotStatus.reserved;
-        }
+      // Concurrency & Active Booking Protection:
+      // Lock the Plot row exclusively before evaluating status change
+      let currentPlot: any = null;
+      if (typeof tx.$queryRaw === 'function') {
+        try {
+          const plotRows = await tx.$queryRaw<any[]>`
+            SELECT * FROM "Plot" WHERE id = ${request.plotId} FOR UPDATE;
+          `;
+          if (Array.isArray(plotRows) && plotRows.length > 0) {
+            currentPlot = plotRows[0];
+          }
+        } catch {}
+      }
+      if (!currentPlot && tx.plot) {
+        currentPlot = await tx.plot.findUnique({ where: { id: request.plotId } });
       }
 
-      // Release long lock
-      await tx.plot.update({
-        where: { id: request.plotId },
-        data: {
-          status: restoredStatus,
-          lockedBy: null,
-          lockedByName: null,
-          lockedAt: null,
-          lockReason: null,
-        },
-      });
+      // Check if the plot already has an active booking or is already booked/allotted
+      let activeBooking: any = null;
+      if (tx.booking && typeof tx.booking.findFirst === 'function') {
+        activeBooking = await tx.booking.findFirst({
+          where: {
+            plotId: request.plotId,
+            status: { notIn: ['cancelled', 'void', 'rejected'] },
+          },
+          select: { id: true },
+        });
+      }
+      const isAlreadyBooked =
+        (currentPlot && (currentPlot.status === PlotStatus.booked || currentPlot.status === PlotStatus.allotted)) ||
+        Boolean(activeBooking);
+
+      const now = new Date();
+      let restoredStatus: PlotStatus = currentPlot?.status || PlotStatus.available;
+
+      if (isAlreadyBooked) {
+        // Plot is already booked. DO NOT reset status to 'available' or 'reserved'!
+        // Only clear the booking request lock if it was held by this request.
+        restoredStatus = currentPlot?.status || PlotStatus.booked;
+        if (currentPlot && currentPlot.lockedBy === requestId) {
+          await tx.plot.update({
+            where: { id: request.plotId },
+            data: {
+              lockedBy: null,
+              lockedByName: null,
+              lockedAt: null,
+              lockReason: null,
+            },
+          });
+        }
+      } else {
+        // Plot has no active bookings; determine whether to restore to 'reserved' or 'available'
+        restoredStatus = PlotStatus.available;
+        if (request.sourceReservationId) {
+          const res = await tx.reservation.findUnique({
+            where: { id: request.sourceReservationId },
+          });
+          if (res && res.status === ReservationStatus.active && res.validUntil > now) {
+            restoredStatus = PlotStatus.reserved;
+          }
+        }
+
+        // Release long lock and update status
+        await tx.plot.update({
+          where: { id: request.plotId },
+          data: {
+            status: restoredStatus,
+            lockedBy: null,
+            lockedByName: null,
+            lockedAt: null,
+            lockReason: null,
+          },
+        });
+      }
 
       const updatedReq = await tx.bookingRequest.update({
         where: { id: requestId },
@@ -458,21 +583,77 @@ export class BookingRequestsService {
     }
 
     const result = await this.prisma.withScopedSession(session, async (tx) => {
-      const request = await tx.bookingRequest.findUnique({
-        where: { id: requestId },
-        include: { plot: true },
+      // 0. Initial un-locked read of BookingRequest to obtain target plotId and pre-validate status
+      let initialReq: any = null;
+      if (tx.bookingRequest && typeof tx.bookingRequest.findUnique === 'function') {
+        initialReq = await tx.bookingRequest.findUnique({ where: { id: requestId } });
+      }
+      if (!initialReq && typeof tx.$queryRaw === 'function') {
+        try {
+          const reqRows = await tx.$queryRaw<any[]>`
+            SELECT id, "plotId", status, "bookingId", "sourceReservationId" FROM "BookingRequest" WHERE id = ${requestId}
+          `;
+          if (Array.isArray(reqRows) && reqRows.length > 0) {
+            initialReq = reqRows[0];
+          }
+        } catch {}
+      }
+
+      if (!initialReq) {
+        throw new NotFoundException({ error: 'REQUEST_NOT_FOUND', message: 'Booking request not found.' });
+      }
+
+      // Fast check prior to lock acquisition
+      if (initialReq.status === 'approved' && initialReq.bookingId) {
+        const existingPlot = await tx.plot.findUnique({ where: { id: initialReq.plotId } });
+        return {
+          alreadyApproved: true,
+          bookingId: initialReq.bookingId,
+          plot: existingPlot,
+          message: 'Booking request was already approved.',
+        };
+      }
+
+      if (initialReq.status !== 'pending') {
+        throw new BadRequestException({
+          error: 'REQUEST_NOT_PENDING',
+          message: `Cannot approve booking request in status '${initialReq.status}'.`,
+        });
+      }
+
+      // 1. Standardize Lock Hierarchy (F-22 Lock Order Alignment)
+      // Acquire exclusive row-level lock on Plot FIRST via assertPlotAvailableAndLock
+      const plot = await assertPlotAvailableAndLock(tx, initialReq.plotId, {
+        sourceReservationId: initialReq.sourceReservationId,
       });
+
+      // 2. Acquire exclusive row-level lock on BookingRequest SECOND and re-read authoritative state
+      let request: any = null;
+      if (typeof tx.$queryRaw === 'function') {
+        try {
+          const reqRows = await tx.$queryRaw<any[]>`
+            SELECT * FROM "BookingRequest" WHERE id = ${requestId} FOR UPDATE
+          `;
+          if (Array.isArray(reqRows) && reqRows.length > 0) {
+            request = reqRows[0];
+          }
+        } catch {}
+      }
+      if (!request && tx.bookingRequest) {
+        request = await tx.bookingRequest.findUnique({ where: { id: requestId } });
+      }
 
       if (!request) {
         throw new NotFoundException({ error: 'REQUEST_NOT_FOUND', message: 'Booking request not found.' });
       }
 
-      // Idempotency: if already approved, return existing booking
+      // Revalidate state under locked BookingRequest row
       if (request.status === 'approved' && request.bookingId) {
         return {
           alreadyApproved: true,
           bookingId: request.bookingId,
-          plot: request.plot,
+          plot,
+          message: 'Booking request was already approved.',
         };
       }
 
@@ -483,34 +664,62 @@ export class BookingRequestsService {
         });
       }
 
-      const plotRows = await tx.$queryRaw<any[]>`
-        SELECT * FROM "Plot" WHERE id = ${request.plotId} FOR UPDATE
-      `;
-      const plot = plotRows[0];
-
-      if (!plot) {
-        throw new NotFoundException({ error: 'PLOT_NOT_FOUND', message: 'Plot not found.' });
-      }
-
-      if (plot.status === PlotStatus.disputed) {
+      if (request.plotId !== initialReq.plotId) {
         throw new ConflictException({
-          error: 'PLOT_DISPUTED',
-          message: 'Plot is currently marked as disputed and cannot be approved for booking.',
-        });
-      }
-
-      if (plot.isAdjustment) {
-        throw new ConflictException({
-          error: 'PLOT_UNDER_ADJUSTMENT',
-          message: 'Plot is currently under Town Planning adjustment and cannot be approved.',
+          error: 'PLOT_MISMATCH',
+          message: 'Booking request plot target has been modified.',
         });
       }
 
       const now = new Date();
       const requestedPrice = Number(request.price);
+      const currentMasterPrice = Number(plot.price);
 
-      // Point 2: Apply price-change logic (including "no payments made" check) ONLY at approval
-      if (requestedPrice !== Number(plot.price)) {
+      // F-21: Retrieve submission baseline and justification reason from request or creation audit
+      let officialPriceAtSubmission: number | undefined =
+        request.officialPriceAtSubmission !== null && request.officialPriceAtSubmission !== undefined
+          ? Number(request.officialPriceAtSubmission)
+          : undefined;
+      let priceChangeReason: string | null = request.priceChangeReason ?? null;
+
+      if (officialPriceAtSubmission === undefined || !priceChangeReason) {
+        const creationAudit = await tx.auditEntry.findFirst({
+          where: {
+            entityType: 'booking_request',
+            entityId: request.id,
+            action: 'BOOKING_REQUEST_CREATED',
+          },
+          select: { oldValue: true, newValue: true },
+        });
+        if (officialPriceAtSubmission === undefined && creationAudit?.oldValue) {
+          const val = (creationAudit.oldValue as any)?.officialPriceAtSubmission;
+          if (val !== undefined && val !== null) {
+            officialPriceAtSubmission = Number(val);
+          }
+        }
+        if (!priceChangeReason && creationAudit?.newValue) {
+          priceChangeReason = (creationAudit.newValue as any)?.priceChangeReason ?? null;
+        }
+      }
+
+      // F-21 Unverifiable Baseline Guard: Prevent approval if historical baseline cannot be established
+      if (officialPriceAtSubmission === undefined) {
+        throw new ConflictException({
+          error: 'UNVERIFIABLE_BASELINE',
+          message: 'Historical master plot price at submission could not be verified from record or audit trail. This request cannot be approved against an unverified baseline and must be reviewed or resubmitted.',
+        });
+      }
+
+      // F-21 Stale Baseline Check: If master plot price drifted since proposal submission, reject to prevent approving against an obsolete baseline
+      if (officialPriceAtSubmission !== currentMasterPrice) {
+        throw new ConflictException({
+          error: 'STALE_PRICE_PROPOSAL',
+          message: `Master plot price has changed from PKR ${officialPriceAtSubmission.toLocaleString()} to PKR ${currentMasterPrice.toLocaleString()} since this request was submitted. The proposal must be re-evaluated.`,
+        });
+      }
+
+      // F-21: Combined atomic approval — if requested price differs from master price, validate and update Plot.price atomically
+      if (requestedPrice !== currentMasterPrice) {
         const existingPayments = await tx.paymentRecord.findMany({
           where: {
             booking: { plotId: plot.id },
@@ -541,7 +750,7 @@ export class BookingRequestsService {
           });
         }
 
-        // Apply new price onto Plot
+        // Apply new price onto Plot atomically as part of this combined approval
         await tx.plot.update({
           where: { id: plot.id },
           data: { price: requestedPrice },
@@ -645,7 +854,13 @@ export class BookingRequestsService {
         },
       });
 
-      // Write AuditEntry
+      // Write AuditEntry with combined approval and price adjustment details
+      const priceDiff = requestedPrice - currentMasterPrice;
+      const pctChange = currentMasterPrice > 0 ? ((priceDiff / currentMasterPrice) * 100).toFixed(1) : '0';
+      const priceDetails = requestedPrice !== currentMasterPrice
+        ? ` Combined price adjustment: PKR ${currentMasterPrice.toLocaleString()} -> PKR ${requestedPrice.toLocaleString()} (${priceDiff >= 0 ? '+' : ''}${pctChange}%). Reason: ${priceChangeReason || 'Super Admin approved combined request'}.`
+        : '';
+
       await tx.auditEntry.create({
         data: {
           actorId: session.adminId || session.username,
@@ -654,7 +869,9 @@ export class BookingRequestsService {
           action: 'BOOKING_REQUEST_APPROVED',
           entityType: 'booking_request',
           entityId: requestId,
-          details: `Booking request for Plot ${plot.plotNumber} approved by ${session.fullName || session.username}. Booking ID: ${booking.id}. Sub-admin: ${request.requestedByAdminId}`,
+          details: `Booking request for Plot ${plot.plotNumber} approved by ${session.fullName || session.username}.${priceDetails} Booking ID: ${booking.id}. Sub-admin: ${request.requestedByAdminId}`,
+          oldValue: { price: currentMasterPrice },
+          newValue: { price: requestedPrice, bookingId: booking.id, decidedByAdminId: session.adminId },
         },
       });
 
@@ -691,7 +908,10 @@ export class BookingRequestsService {
       ok: true,
       bookingId: result.bookingId,
       customerId: (result as any).customerId,
-      message: 'Booking request approved successfully.',
+      alreadyApproved: Boolean(result.alreadyApproved),
+      message: result.alreadyApproved
+        ? 'Booking request was already approved.'
+        : 'Booking request approved successfully.',
     };
   }
 
@@ -740,33 +960,64 @@ export class BookingRequestsService {
 
         const pendingCount = isPendingFilter ? total : (maybePending ?? 0);
 
-        const formatted = requests.map((r) => ({
-          id: r.id,
-          plotId: r.plotId,
-          plotNumber: r.plot?.plotNumber,
-          plotSize: r.plot?.size,
-          plotPrice: Number(r.plot?.price),
-          blockName: r.blockId,
-          customerName: r.applicantName,
-          customerCity: r.city,
-          customerPhone: r.phone,
-          customerCnic: r.cnic,
-          customerEmail: r.email,
-          price: Number(r.price),
-          paymentReference: r.paymentReference,
-          paymentMethod: r.paymentMethod,
-          initialPaymentType: r.initialPaymentType,
-          receiptFileUrl: r.receiptFileUrl,
-          matchedCustomerId: r.matchedCustomerId,
-          status: r.status,
-          rejectionReason: r.rejectionReason,
-          requestedByAdminId: r.requestedByAdminId,
-          decidedAt: r.decidedAt,
-          decidedByAdminId: r.decidedByAdminId,
-          bookingId: r.bookingId,
-          createdAt: r.createdAt,
-          updatedAt: r.updatedAt,
-        }));
+        const requestIds = requests.map((r) => r.id);
+        const audits = requestIds.length > 0
+          ? await tx.auditEntry.findMany({
+              where: {
+                entityType: 'booking_request',
+                entityId: { in: requestIds },
+                action: 'BOOKING_REQUEST_CREATED',
+              },
+              select: { entityId: true, oldValue: true, newValue: true },
+            })
+          : [];
+        const auditMap = new Map<string, { officialPriceAtSubmission?: number; priceChangeReason?: string }>();
+        for (const a of audits) {
+          auditMap.set(a.entityId, {
+            officialPriceAtSubmission: (a.oldValue as any)?.officialPriceAtSubmission,
+            priceChangeReason: (a.newValue as any)?.priceChangeReason,
+          });
+        }
+
+        const formatted = requests.map((r) => {
+          const auditInfo = auditMap.get(r.id);
+          return {
+            id: r.id,
+            plotId: r.plotId,
+            plotNumber: r.plot?.plotNumber,
+            plotSize: r.plot?.size,
+            plotPrice: Number(r.plot?.price),
+            officialPriceAtSubmission: r.officialPriceAtSubmission !== null && r.officialPriceAtSubmission !== undefined
+              ? Number(r.officialPriceAtSubmission)
+              : (auditInfo?.officialPriceAtSubmission !== undefined && auditInfo?.officialPriceAtSubmission !== null
+                  ? Number(auditInfo.officialPriceAtSubmission)
+                  : null),
+            proposedPrice: r.proposedPrice !== null && r.proposedPrice !== undefined
+              ? Number(r.proposedPrice)
+              : Number(r.price),
+            priceChangeReason: r.priceChangeReason ?? auditInfo?.priceChangeReason ?? null,
+            blockName: r.blockId,
+            customerName: r.applicantName,
+            customerCity: r.city,
+            customerPhone: r.phone,
+            customerCnic: r.cnic,
+            customerEmail: r.email,
+            price: Number(r.price),
+            paymentReference: r.paymentReference,
+            paymentMethod: r.paymentMethod,
+            initialPaymentType: r.initialPaymentType,
+            receiptFileUrl: r.receiptFileUrl,
+            matchedCustomerId: r.matchedCustomerId,
+            status: r.status,
+            rejectionReason: r.rejectionReason,
+            requestedByAdminId: r.requestedByAdminId,
+            decidedAt: r.decidedAt,
+            decidedByAdminId: r.decidedByAdminId,
+            bookingId: r.bookingId,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+          };
+        });
 
         return {
           ok: true,
@@ -857,35 +1108,66 @@ export class BookingRequestsService {
 
         const pendingCount = isPendingFilter ? total : (maybePending ?? 0);
 
-        const formatted = requests.map((r) => ({
-          id: r.id,
-          plotId: r.plotId,
-          plotNumber: r.plot?.plotNumber,
-          plotSize: r.plot?.size,
-          plotPrice: Number(r.plot?.price),
-          blockName: r.blockId,
-          customerName: r.applicantName,
-          customerCity: r.city,
-          customerPhone: r.phone,
-          customerCnic: r.cnic,
-          customerEmail: r.email,
-          price: Number(r.price),
-          paymentReference: r.paymentReference,
-          paymentMethod: r.paymentMethod,
-          initialPaymentType: r.initialPaymentType,
-          receiptFileUrl: r.receiptFileUrl,
-          matchedCustomerId: r.matchedCustomerId,
-          status: r.status,
-          rejectionReason: r.rejectionReason,
-          requestedByAdminId: r.requestedByAdminId,
-          requestedByAdminName: r.requestedByAdmin?.fullName || r.requestedByAdmin?.username,
-          decidedAt: r.decidedAt,
-          decidedByAdminId: r.decidedByAdminId,
-          decidedByAdminName: r.decidedByAdmin?.fullName || r.decidedByAdmin?.username,
-          bookingId: r.bookingId,
-          createdAt: r.createdAt,
-          updatedAt: r.updatedAt,
-        }));
+        const requestIds = requests.map((r) => r.id);
+        const audits = requestIds.length > 0
+          ? await tx.auditEntry.findMany({
+              where: {
+                entityType: 'booking_request',
+                entityId: { in: requestIds },
+                action: 'BOOKING_REQUEST_CREATED',
+              },
+              select: { entityId: true, oldValue: true, newValue: true },
+            })
+          : [];
+        const auditMap = new Map<string, { officialPriceAtSubmission?: number; priceChangeReason?: string }>();
+        for (const a of audits) {
+          auditMap.set(a.entityId, {
+            officialPriceAtSubmission: (a.oldValue as any)?.officialPriceAtSubmission,
+            priceChangeReason: (a.newValue as any)?.priceChangeReason,
+          });
+        }
+
+        const formatted = requests.map((r) => {
+          const auditInfo = auditMap.get(r.id);
+          return {
+            id: r.id,
+            plotId: r.plotId,
+            plotNumber: r.plot?.plotNumber,
+            plotSize: r.plot?.size,
+            plotPrice: Number(r.plot?.price),
+            officialPriceAtSubmission: r.officialPriceAtSubmission !== null && r.officialPriceAtSubmission !== undefined
+              ? Number(r.officialPriceAtSubmission)
+              : (auditInfo?.officialPriceAtSubmission !== undefined && auditInfo?.officialPriceAtSubmission !== null
+                  ? Number(auditInfo.officialPriceAtSubmission)
+                  : null),
+            proposedPrice: r.proposedPrice !== null && r.proposedPrice !== undefined
+              ? Number(r.proposedPrice)
+              : Number(r.price),
+            priceChangeReason: r.priceChangeReason ?? auditInfo?.priceChangeReason ?? null,
+            blockName: r.blockId,
+            customerName: r.applicantName,
+            customerCity: r.city,
+            customerPhone: r.phone,
+            customerCnic: r.cnic,
+            customerEmail: r.email,
+            price: Number(r.price),
+            paymentReference: r.paymentReference,
+            paymentMethod: r.paymentMethod,
+            initialPaymentType: r.initialPaymentType,
+            receiptFileUrl: r.receiptFileUrl,
+            matchedCustomerId: r.matchedCustomerId,
+            status: r.status,
+            rejectionReason: r.rejectionReason,
+            requestedByAdminId: r.requestedByAdminId,
+            requestedByAdminName: r.requestedByAdmin?.fullName || r.requestedByAdmin?.username,
+            decidedAt: r.decidedAt,
+            decidedByAdminId: r.decidedByAdminId,
+            decidedByAdminName: r.decidedByAdmin?.fullName || r.decidedByAdmin?.username,
+            bookingId: r.bookingId,
+            createdAt: r.createdAt,
+            updatedAt: r.updatedAt,
+          };
+        });
 
         return {
           ok: true,
