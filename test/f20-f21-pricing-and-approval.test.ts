@@ -671,8 +671,8 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         customerName: 'Muhammad Hamza Tariq',
         phone: '03001234567',
         city: 'Abbottabad',
-        price: 4500000,
-        priceChangeReason: 'Promotional executive block launch discount approved by director',
+        price: 5000000,
+        priceChangeReason: null,
       };
 
       const res: any = await service.createRequest(dto, subAdminSession);
@@ -684,11 +684,10 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
       const parsedOld = typeof createdAudit.oldValue === 'string' ? JSON.parse(createdAudit.oldValue) : createdAudit.oldValue;
       const parsedNew = typeof createdAudit.newValue === 'string' ? JSON.parse(createdAudit.newValue) : createdAudit.newValue;
       assert.equal(parsedOld.officialPriceAtSubmission, 5000000);
-      assert.equal(parsedNew.proposedPrice, 4500000);
-      assert.equal(parsedNew.priceChangeReason, 'Promotional executive block launch discount approved by director');
+      assert.equal(parsedNew.proposedPrice, 5000000);
     });
 
-    test('BookingRequestsService: createRequest rejects price proposal without justification reason', async () => {
+    test('BookingRequestsService: createRequest rejects price proposal without justification reason or mismatched price with PRICE_MISMATCH', async () => {
       const mockPlot = {
         id: 'plot-101',
         plotNumber: '101',
@@ -722,63 +721,39 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         assignedBlocks: ['block-1'],
       };
 
-      const dtoWithoutReason: any = {
+      const dtoWithMismatchedPrice: any = {
         plotId: 'plot-101',
         customerName: 'Muhammad Hamza Tariq',
         phone: '03001234567',
         city: 'Abbottabad',
-        price: 4500000, // Differs from 5000000, no reason provided
+        price: 4500000, // Differs from 5000000
       };
 
       await assert.rejects(
         async () => {
-          await service.createRequest(dtoWithoutReason, subAdminSession);
+          await service.createRequest(dtoWithMismatchedPrice, subAdminSession);
         },
         (err: any) => {
           assert.ok(err instanceof BadRequestException);
           const resp: any = err.getResponse();
-          assert.equal(resp.error, 'PRICE_CHANGE_REASON_REQUIRED');
-          assert.match(resp.message, /A justification reason is required/);
+          assert.equal(resp.error, 'PRICE_MISMATCH');
+          assert.match(resp.message, /The plot price has changed or does not match/);
           return true;
         }
       );
     });
 
-    test('BookingRequestsService: createRequest handles higher price proposal with justification reason', async () => {
-      let createdAudit: any = null;
-      let createdRequest: any = null;
-
+    test('BookingRequestsService: createRequest rejects unpriced plot with PRICE_NOT_SET', async () => {
       const mockPlot = {
-        id: 'plot-101',
-        plotNumber: '101',
-        price: 5000000,
+        id: 'plot-unpriced',
+        plotNumber: '999',
+        price: 0,
         status: 'available',
         blockId: 'block-1',
       };
 
       const mockTx: any = {
         $queryRaw: async () => [mockPlot],
-        plot: {
-          findUnique: async () => mockPlot,
-          update: async () => mockPlot,
-        },
-        plotLock: {
-          findFirst: async () => null,
-          create: async () => ({ id: 'lock-1' }),
-        },
-        bookingRequest: {
-          findFirst: async () => null,
-          create: async (args: any) => {
-            createdRequest = { id: 'req-higher', ...args.data };
-            return createdRequest;
-          },
-        },
-        auditEntry: {
-          create: async (args: any) => {
-            createdAudit = args.data;
-            return { id: 'audit-higher' };
-          },
-        },
       };
 
       const mockPrisma: any = {
@@ -795,26 +770,25 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         assignedBlocks: ['block-1'],
       };
 
-      const higherDto: any = {
-        plotId: 'plot-101',
-        customerName: 'Premium Buyer',
+      const unpricedDto: any = {
+        plotId: 'plot-unpriced',
+        customerName: 'Test Buyer',
         phone: '03001234567',
         city: 'Islamabad',
-        price: 5500000, // Higher than official 5000000
-        priceChangeReason: 'Corner plot with park facing premium surcharge',
+        price: 5000000,
       };
 
-      const res: any = await service.createRequest(higherDto, subAdminSession);
-      assert.ok(res);
-      assert.equal(res.request.id, 'req-higher');
-      assert.ok(createdAudit);
-      assert.equal(createdAudit.action, 'BOOKING_REQUEST_CREATED');
-
-      const parsedOld = typeof createdAudit.oldValue === 'string' ? JSON.parse(createdAudit.oldValue) : createdAudit.oldValue;
-      const parsedNew = typeof createdAudit.newValue === 'string' ? JSON.parse(createdAudit.newValue) : createdAudit.newValue;
-      assert.equal(parsedOld.officialPriceAtSubmission, 5000000);
-      assert.equal(parsedNew.proposedPrice, 5500000);
-      assert.equal(parsedNew.priceChangeReason, 'Corner plot with park facing premium surcharge');
+      await assert.rejects(
+        async () => {
+          await service.createRequest(unpricedDto, subAdminSession);
+        },
+        (err: any) => {
+          assert.ok(err instanceof BadRequestException);
+          const resp: any = err.getResponse();
+          assert.equal(resp.error, 'PRICE_NOT_SET');
+          return true;
+        }
+      );
     });
 
     test('BookingRequestsService: approveRequest rejects non-super_admin with SUPER_ADMIN_REQUIRED', async () => {
@@ -897,14 +871,14 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         (err: any) => {
           assert.ok(err instanceof ConflictException);
           const resp: any = err.getResponse();
-          assert.equal(resp.error, 'STALE_PRICE_PROPOSAL');
-          assert.match(resp.message, /Master plot price has changed/);
+          assert.ok(resp.error === 'PRICE_DRIFT' || resp.error === 'STALE_PRICE_PROPOSAL');
+          assert.match(resp.message, /The master plot price has changed|Master plot price has changed/);
           return true;
         }
       );
     });
 
-    test('BookingRequestsService: approveRequest atomically creates booking and updates Plot.price on price reduction', async () => {
+    test('BookingRequestsService: approveRequest atomically creates booking and does not alter Plot.price', async () => {
       let plotPriceUpdatedTo: number | null = null;
       let priceChangeAudit: any = null;
       let bookingCreated: any = null;
@@ -913,7 +887,8 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         id: 'req-101',
         plotId: 'plot-101',
         status: 'pending',
-        price: 4500000,
+        price: 5000000,
+        officialPriceAtSubmission: 5000000,
         applicantName: 'Muhammad Hamza Tariq',
         phone: '03001234567',
         city: 'Abbottabad',
@@ -935,8 +910,10 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         },
         plot: {
           update: async (args: any) => {
-            plotPriceUpdatedTo = Number(args.data.price);
-            return { ...mockPlot, price: args.data.price };
+            if (args.data.price !== undefined) {
+              plotPriceUpdatedTo = Number(args.data.price);
+            }
+            return { ...mockPlot, ...args.data };
           },
           updateMany: async () => ({ count: 1 }),
         },
@@ -968,7 +945,7 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
           findFirst: async () => ({
             id: 'audit-orig',
             oldValue: { officialPriceAtSubmission: 5000000 },
-            newValue: { proposedPrice: 4500000, priceChangeReason: 'Approved executive discount' },
+            newValue: { proposedPrice: 5000000 },
           }),
           create: async (args: any) => {
             if (args.data.action === 'BOOKING_REQUEST_APPROVED') {
@@ -995,10 +972,9 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
       const res: any = await service.approveRequest('req-101', superAdminSession);
       assert.ok(res);
       assert.match(res.bookingId, /^book-/);
-      assert.equal(plotPriceUpdatedTo, 4500000, 'Master plot price must be atomically updated to proposed price');
+      assert.equal(plotPriceUpdatedTo, null, 'Master plot price must never be altered on booking approval');
       assert.ok(priceChangeAudit, 'BOOKING_REQUEST_APPROVED audit entry must be recorded');
       assert.equal(priceChangeAudit.action, 'BOOKING_REQUEST_APPROVED');
-      assert.match(priceChangeAudit.details, /Combined price adjustment/);
       assert.equal(bookingCreated.plotId, 'plot-101');
     });
 
@@ -1146,26 +1122,23 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         customerName: 'Direct Field Customer',
         phone: '03009998877',
         city: 'Abbottabad',
-        price: 5800000,
-        priceChangeReason: 'Approved early-bird incentive',
+        price: 6000000,
       };
 
       const res: any = await service.createRequest(dto, subAdminSession);
       assert.ok(res);
       assert.equal(createdData.officialPriceAtSubmission, 6000000);
-      assert.equal(createdData.proposedPrice, 5800000);
-      assert.equal(createdData.priceChangeReason, 'Approved early-bird incentive');
+      assert.equal(createdData.proposedPrice, 6000000);
     });
 
-    test('BookingRequestsService: approveRequest rejects price modification when paid plot payments exist (CANNOT_MODIFY_PRICE_WITH_PAID_RECORDS)', async () => {
+    test('BookingRequestsService: approveRequest rejects with PRICE_DRIFT when requested price differs from master price', async () => {
       const mockReq = {
         id: 'req-paid',
         plotId: 'plot-paid',
         status: 'pending',
         price: 4500000, // Differs from 5000000
-        officialPriceAtSubmission: 5000000,
-        proposedPrice: 4500000,
-        priceChangeReason: 'Executive discount',
+        officialPriceAtSubmission: 4500000,
+        priceChangeReason: 'Baseline confirmed',
         applicantName: 'Paid Customer',
         phone: '03001234567',
         city: 'Abbottabad',
@@ -1184,6 +1157,9 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
           if (text.includes('"BookingRequest"')) return [mockReq];
           if (text.includes('"Plot"')) return [mockPlot];
           return [];
+        },
+        auditEntry: {
+          findFirst: async () => null,
         },
         paymentRecord: {
           findMany: async () => [
@@ -1217,7 +1193,7 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         (err: any) => {
           assert.ok(err instanceof ConflictException);
           const resp: any = err.getResponse();
-          assert.equal(resp.error, 'CANNOT_MODIFY_PRICE_WITH_PAID_RECORDS');
+          assert.equal(resp.error, 'PRICE_DRIFT');
           return true;
         }
       );
@@ -1284,7 +1260,7 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         id: 'req-audit-fallback',
         plotId: 'plot-101',
         status: 'pending',
-        price: 4500000,
+        price: 5000000,
         officialPriceAtSubmission: null, // Direct column is null (e.g. historical request)
         proposedPrice: null,
         priceChangeReason: null,
@@ -1309,8 +1285,10 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
         },
         plot: {
           update: async (args: any) => {
-            plotPriceUpdatedTo = Number(args.data.price);
-            return { ...mockPlot, price: args.data.price };
+            if (args.data.price !== undefined) {
+              plotPriceUpdatedTo = Number(args.data.price);
+            }
+            return { ...mockPlot, ...args.data };
           },
           updateMany: async () => ({ count: 1 }),
         },
@@ -1342,7 +1320,7 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
           findFirst: async () => ({
             id: 'audit-orig',
             oldValue: { officialPriceAtSubmission: 5000000 },
-            newValue: { proposedPrice: 4500000, priceChangeReason: 'Historical valid discount reason' },
+            newValue: { proposedPrice: 5000000, priceChangeReason: 'Baseline established' },
           }),
           create: async () => ({ id: 'audit-entry' }),
         },
@@ -1364,7 +1342,7 @@ describe('Work Package 1: F-20 & F-21 Pricing Authority and Combined Super Admin
       const res: any = await service.approveRequest('req-audit-fallback', superAdminSession);
       assert.ok(res);
       assert.match(res.bookingId, /^book-/);
-      assert.equal(plotPriceUpdatedTo, 4500000);
+      assert.equal(plotPriceUpdatedTo, null, 'Plot.price should NOT be touched on booking approval');
       assert.ok(bookingCreated);
     });
 

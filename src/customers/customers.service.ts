@@ -1684,7 +1684,7 @@ export class CustomersService {
       if (parsedPrice !== Number(plot.price)) {
         throw new BadRequestException({
           error: 'PRICE_MISMATCH',
-          message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+          message: `The plot price has changed or does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
         });
       }
     }
@@ -2121,7 +2121,7 @@ export class CustomersService {
         if (parsedPrice !== Number(plot.price)) {
           throw new BadRequestException({
             error: 'PRICE_MISMATCH',
-            message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+            message: `The plot price has changed or does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
           });
         }
       }
@@ -2131,7 +2131,7 @@ export class CustomersService {
         if (parsedPlanTotal !== Number(plot.price)) {
           throw new BadRequestException({
             error: 'PRICE_MISMATCH',
-            message: `Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+            message: `The plot price has changed or does not match authoritative master plot price. Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
           });
         }
       }
@@ -2847,7 +2847,7 @@ export class CustomersService {
       if (parsedPrice !== Number(plot.price)) {
         throw new BadRequestException({
           error: 'PRICE_MISMATCH',
-          message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+          message: `The plot price has changed or does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
         });
       }
     }
@@ -2857,7 +2857,7 @@ export class CustomersService {
       if (parsedPlanTotal !== Number(plot.price)) {
         throw new BadRequestException({
           error: 'PRICE_MISMATCH',
-          message: `Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+          message: `The plot price has changed or does not match authoritative master plot price. Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
         });
       }
     }
@@ -3219,7 +3219,7 @@ export class CustomersService {
       if (parsedPrice !== Number(plot.price)) {
         throw new BadRequestException({
           error: 'PRICE_MISMATCH',
-          message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+          message: `The plot price has changed or does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
         });
       }
     }
@@ -3229,7 +3229,7 @@ export class CustomersService {
       if (parsedPlanTotal !== Number(plot.price)) {
         throw new BadRequestException({
           error: 'PRICE_MISMATCH',
-          message: `Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+          message: `The plot price has changed or does not match authoritative master plot price. Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
         });
       }
     }
@@ -4869,7 +4869,7 @@ export class CustomersService {
         if (parsedPrice !== Number(plot.price)) {
           throw new BadRequestException({
             error: 'PRICE_MISMATCH',
-            message: `Supplied plotPrice (PKR ${parsedPrice.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+            message: `The plot price has changed or does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
           });
         }
       }
@@ -4879,7 +4879,7 @@ export class CustomersService {
         if (parsedPlanTotal !== Number(plot.price)) {
           throw new BadRequestException({
             error: 'PRICE_MISMATCH',
-            message: `Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}).`,
+            message: `The plot price has changed or does not match authoritative master plot price. Installment plan total payment (PKR ${parsedPlanTotal.toLocaleString()}) does not match authoritative master plot price (PKR ${Number(plot.price).toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
           });
         }
       }

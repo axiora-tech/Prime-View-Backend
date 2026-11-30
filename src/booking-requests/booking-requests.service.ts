@@ -78,14 +78,20 @@ export class BookingRequestsService {
         throw new NotFoundException({ error: 'PLOT_NOT_FOUND', message: 'Plot not found.' });
       }
 
-      // F-21: Mandatory justification reason whenever proposed price differs from master plot price (higher or lower)
-      if (Number(plot.price) > 0 && priceNum !== Number(plot.price)) {
-        if (!dto.priceChangeReason || !dto.priceChangeReason.trim()) {
-          throw new BadRequestException({
-            error: 'PRICE_CHANGE_REASON_REQUIRED',
-            message: 'A justification reason is required whenever the proposed booking price differs from the official society price.',
-          });
-        }
+      // Single Source of Truth Pricing: Booking requests must match authoritative master plot price
+      const officialMasterPrice = Number(plot.price);
+      if (officialMasterPrice <= 0) {
+        throw new BadRequestException({
+          error: 'PRICE_NOT_SET',
+          message: 'This plot does not have an official price set in the Master Plan.',
+        });
+      }
+
+      if (priceNum !== officialMasterPrice) {
+        throw new BadRequestException({
+          error: 'PRICE_MISMATCH',
+          message: `The plot price has changed or does not match the official master price (PKR ${officialMasterPrice.toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
+        });
       }
 
       if (plot.isAdjustment) {
@@ -718,73 +724,21 @@ export class BookingRequestsService {
         });
       }
 
-      // F-21 Stale Baseline Check: If master plot price drifted since proposal submission, reject to prevent approving against an obsolete baseline
-      if (officialPriceAtSubmission !== currentMasterPrice) {
+      // Single Source of Truth Pricing:
+      // If the master plot price changed since submission or differs from requested price, reject.
+      // Official plot price can ONLY be changed via Master Plan -> Edit Plot -> Update Price.
+      // Booking approval NEVER alters the official master plot price.
+      if (requestedPrice !== currentMasterPrice) {
         throw new ConflictException({
-          error: 'STALE_PRICE_PROPOSAL',
-          message: `Master plot price has changed from PKR ${officialPriceAtSubmission.toLocaleString()} to PKR ${currentMasterPrice.toLocaleString()} since this request was submitted. The proposal must be re-evaluated.`,
+          error: 'PRICE_DRIFT',
+          message: `The master plot price has changed from PKR ${requestedPrice.toLocaleString()} to PKR ${currentMasterPrice.toLocaleString()} since this request was submitted. The booking request cannot be approved against an obsolete price and must be refreshed.`,
         });
       }
 
-      // F-21: Combined atomic approval — if requested price differs from master price, validate and update Plot.price atomically
-      if (requestedPrice !== currentMasterPrice) {
-        const existingPayments = await tx.paymentRecord.findMany({
-          where: {
-            booking: { plotId: plot.id },
-            status: PaymentStatus.paid,
-            paidAmount: { gt: 0 },
-            feeType: {
-              in: [
-                FeeType.plot_downpayment,
-                FeeType.plot_installment,
-                FeeType.plot_biannual,
-                FeeType.plot_possession,
-                FeeType.plot_one_time,
-              ],
-            },
-          },
-          select: {
-            id: true,
-            feeType: true,
-            paidAmount: true,
-            status: true,
-          },
-        });
-
-        if (existingPayments.length > 0) {
-          throw new ConflictException({
-            error: 'CANNOT_MODIFY_PRICE_WITH_PAID_RECORDS',
-            message: 'Cannot apply requested price change because plot payments have already been recorded.',
-          });
-        }
-
-        // Apply new price onto Plot atomically as part of this combined approval
-        await tx.plot.update({
-          where: { id: plot.id },
-          data: { price: requestedPrice },
-        });
-        plot.price = requestedPrice as any;
-
-        // Record traceable plot price update in AuditEntry (Requirement 6)
-        await tx.auditEntry.create({
-          data: {
-            actorId: session.adminId || session.username,
-            actorName: session.fullName || session.username,
-            actorRole: session.role,
-            action: 'PLOT_PRICE_UPDATED',
-            entityType: 'plot',
-            entityId: plot.id,
-            details: `Approved price adjustment for plot ${plot.plotNumber} from PKR ${currentMasterPrice.toLocaleString()} to PKR ${requestedPrice.toLocaleString()} via booking request ${requestId}. Reason: ${priceChangeReason || 'Super Admin approved price adjustment'}`,
-            oldValue: { price: currentMasterPrice },
-            newValue: {
-              price: requestedPrice,
-              difference: requestedPrice - currentMasterPrice,
-              reason: priceChangeReason || 'Super Admin approved price adjustment',
-              approver: session.fullName || session.username,
-              bookingRequestId: requestId,
-              approvedAt: now.toISOString(),
-            },
-          },
+      if (officialPriceAtSubmission !== undefined && officialPriceAtSubmission !== currentMasterPrice) {
+        throw new ConflictException({
+          error: 'STALE_PRICE_PROPOSAL',
+          message: `Master plot price has changed from PKR ${officialPriceAtSubmission.toLocaleString()} to PKR ${currentMasterPrice.toLocaleString()} since this request was submitted. The proposal must be re-evaluated.`,
         });
       }
 

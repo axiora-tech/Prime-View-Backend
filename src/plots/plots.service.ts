@@ -1081,17 +1081,17 @@ export class PlotsService {
       // 4. Compute Installment Plan & Validation
       const plotPriceNum = Number(plot.price);
 
-      // F-20: Master Plot.price is strictly authoritative. Any mismatched client price is rejected.
+      // Single Source of Truth Pricing: Master Plot.price is strictly authoritative. Any mismatched client price is rejected.
       if (dto.salePrice !== undefined && dto.salePrice !== null && Number(dto.salePrice) !== plotPriceNum) {
         throw new BadRequestException({
           error: 'PRICE_MISMATCH',
-          message: `Supplied salePrice (PKR ${Number(dto.salePrice).toLocaleString()}) does not match authoritative master plot price (PKR ${plotPriceNum.toLocaleString()}).`,
+          message: `The plot price has changed or does not match authoritative master plot price (PKR ${plotPriceNum.toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
         });
       }
       if (dto.installmentPlan?.totalPayment !== undefined && dto.installmentPlan?.totalPayment !== null && Number(dto.installmentPlan.totalPayment) !== plotPriceNum) {
         throw new BadRequestException({
           error: 'PRICE_MISMATCH',
-          message: `Installment plan total payment (PKR ${Number(dto.installmentPlan.totalPayment).toLocaleString()}) does not match authoritative master plot price (PKR ${plotPriceNum.toLocaleString()}).`,
+          message: `The plot price has changed or does not match authoritative master plot price. Installment plan total payment (PKR ${Number(dto.installmentPlan.totalPayment).toLocaleString()}) does not match authoritative master plot price (PKR ${plotPriceNum.toLocaleString()}). Please refresh the page to load the latest authoritative price.`,
         });
       }
 
