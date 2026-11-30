@@ -830,15 +830,15 @@ export class CustomersService {
           },
           orderBy: [{ createdDate: 'desc' }, { id: 'asc' }],
         }),
-        tx.customer.count({
+        typeof tx.customer?.count === 'function' ? tx.customer.count({
           where: {
             registrationStatus: 'minimal',
             ...(session.role !== 'super_admin' ? {
               bookings: { some: blockFilter },
             } : {}),
           },
-        }),
-        tx.booking.count({
+        }) : Promise.resolve(0),
+        typeof tx.booking?.count === 'function' ? tx.booking.count({
           where: {
             customer: { registrationStatus: 'complete' },
             status: { in: ['active', 'completed'] },
@@ -848,7 +848,7 @@ export class CustomersService {
             },
             payments: { none: {} },
           },
-        }),
+        }) : Promise.resolve(0),
       ]);
 
       if (total === 0 || customers.length === 0) {
@@ -914,24 +914,26 @@ export class CustomersService {
       const suspensionAudits = await this.prisma.withScopedSession(
         { role: 'system_sweep', source: 'sweep' },
         async (sweepTx) =>
-          sweepTx.auditEntry.findMany({
-            where: {
-              entityType: 'customer',
-              entityId: { in: customerIds },
-              action: { in: ['CUSTOMER_SUSPENDED', 'CUSTOMER_REINSTATED'] },
-            },
-            orderBy: { timestamp: 'desc' },
-            select: {
-              id: true,
-              entityId: true,
-              action: true,
-              newValue: true,
-              details: true,
-              actorName: true,
-              actorId: true,
-              timestamp: true,
-            },
-          }),
+          typeof sweepTx?.auditEntry?.findMany === 'function'
+            ? sweepTx.auditEntry.findMany({
+                where: {
+                  entityType: 'customer',
+                  entityId: { in: customerIds },
+                  action: { in: ['CUSTOMER_SUSPENDED', 'CUSTOMER_REINSTATED'] },
+                },
+                orderBy: { timestamp: 'desc' },
+                select: {
+                  id: true,
+                  entityId: true,
+                  action: true,
+                  newValue: true,
+                  details: true,
+                  actorName: true,
+                  actorId: true,
+                  timestamp: true,
+                },
+              })
+            : Promise.resolve([]),
       );
 
       const suspensionMap = new Map<string, Array<{

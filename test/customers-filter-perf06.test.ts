@@ -15,7 +15,7 @@ describe('PERF-06: Customer Directory Filter Composition Regression Test Suite',
     const mockTx = {
       customer: {
         count: async (args: any) => {
-          capturedCountArgs = args;
+          if (!capturedCountArgs) capturedCountArgs = args;
           return opts.totalCount !== undefined ? opts.totalCount : (opts.customers ? opts.customers.length : 0);
         },
         findMany: async (args: any) => {

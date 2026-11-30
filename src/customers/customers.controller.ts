@@ -60,9 +60,12 @@ export class CustomersController {
     @Query('search') search?: string,
     @Query('status') status?: string,
   ) {
-    const limit = Math.min(Math.max(1, parseInt(pageSize || '25', 10)), 100);
+    const rawLimit = parseInt(pageSize || '25', 10);
+    const limit = Math.min(Math.max(1, isNaN(rawLimit) ? 25 : rawLimit), 100);
+    const rawPage = parseInt(page || '1', 10);
+    const safePage = isNaN(rawPage) || rawPage < 1 ? 1 : rawPage;
     return this.customersService.findAll(session, {
-      page: Math.max(1, parseInt(page || '1', 10)),
+      page: safePage,
       pageSize: limit,
       search,
       status,
