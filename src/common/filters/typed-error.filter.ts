@@ -283,6 +283,17 @@ export class TypedErrorFilter implements ExceptionFilter {
           message: 'The requested operation refers to a record that does not exist or has been removed.',
         });
       }
+
+      if (prismaCode === 'P2022') {
+        const column = (exception as any)?.meta?.column || (exception as any)?.meta?.table || 'unknown';
+        this.logger.error(`[SchemaDrift P2022] [Ref: ${correlationId}] Database column or table does not exist: ${column}`);
+        return response.status(HttpStatus.INTERNAL_SERVER_ERROR).json({
+          statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
+          error: 'SCHEMA_OUT_OF_SYNC',
+          message: 'A database schema column or table was not found. Please contact system administration.',
+          referenceId: correlationId,
+        });
+      }
     }
 
     // ── 2. LOGGING UNHANDLED EXCEPTIONS SAFELY ────────────────────
