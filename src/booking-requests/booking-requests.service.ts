@@ -13,6 +13,14 @@ import { RejectBookingRequestDto } from './dto/reject-booking-request.dto';
 import { updatePlotStatus } from '../plots/update-plot-status';
 import { assertPlotAvailableAndLock } from '../plots/concurrency-guard';
 
+export function isAuthorizedApprover(session: any): boolean {
+  if (!session) return false;
+  if (session.role === 'super_admin') return true;
+  if (session.permissions?.can_approve_booking_requests === true) return true;
+  if (session.permissions?.can_book === true && session.role !== 'sub_admin') return true;
+  return false;
+}
+
 @Injectable()
 export class BookingRequestsService {
   constructor(
@@ -410,7 +418,7 @@ export class BookingRequestsService {
    * 3. Super-admin rejects booking request with required reason.
    */
   async rejectRequest(requestId: string, dto: RejectBookingRequestDto, session: any) {
-    if (session.role !== 'super_admin') {
+    if (!isAuthorizedApprover(session)) {
       throw new ForbiddenException({
         error: 'SUPER_ADMIN_REQUIRED',
         message: 'Only Super Administrators can reject booking requests.',
@@ -575,7 +583,7 @@ export class BookingRequestsService {
    * Attaches booking to applicant (Point 7 CNIC identity).
    */
   async approveRequest(requestId: string, session: any) {
-    if (session.role !== 'super_admin') {
+    if (!isAuthorizedApprover(session)) {
       throw new ForbiddenException({
         error: 'SUPER_ADMIN_REQUIRED',
         message: 'Only Super Administrators can approve booking requests.',
@@ -756,6 +764,28 @@ export class BookingRequestsService {
           data: { price: requestedPrice },
         });
         plot.price = requestedPrice as any;
+
+        // Record traceable plot price update in AuditEntry (Requirement 6)
+        await tx.auditEntry.create({
+          data: {
+            actorId: session.adminId || session.username,
+            actorName: session.fullName || session.username,
+            actorRole: session.role,
+            action: 'PLOT_PRICE_UPDATED',
+            entityType: 'plot',
+            entityId: plot.id,
+            details: `Approved price adjustment for plot ${plot.plotNumber} from PKR ${currentMasterPrice.toLocaleString()} to PKR ${requestedPrice.toLocaleString()} via booking request ${requestId}. Reason: ${priceChangeReason || 'Super Admin approved price adjustment'}`,
+            oldValue: { price: currentMasterPrice },
+            newValue: {
+              price: requestedPrice,
+              difference: requestedPrice - currentMasterPrice,
+              reason: priceChangeReason || 'Super Admin approved price adjustment',
+              approver: session.fullName || session.username,
+              bookingRequestId: requestId,
+              approvedAt: now.toISOString(),
+            },
+          },
+        });
       }
 
       // Point 7: Resolve Customer Identity
@@ -1042,7 +1072,7 @@ export class BookingRequestsService {
    * 6. Super-admin queries all booking requests with filtering, pagination & status counts.
    */
   async getAllRequests(session: any, query: { status?: string; page?: string; pageSize?: string }) {
-    if (session.role !== 'super_admin') {
+    if (!isAuthorizedApprover(session)) {
       throw new ForbiddenException({
         error: 'SUPER_ADMIN_REQUIRED',
         message: 'Only Super Administrators can review all booking requests.',

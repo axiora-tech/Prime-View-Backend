@@ -1,4 +1,4 @@
-import { IsNotEmpty, IsNumber, Min } from 'class-validator';
+import { IsNotEmpty, IsNumber, Min, IsOptional, IsString } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class UpdatePlotPriceDto {
@@ -7,4 +7,8 @@ export class UpdatePlotPriceDto {
   @IsNumber()
   @Min(1)
   price: number;
+
+  @IsOptional()
+  @IsString()
+  reason?: string;
 }

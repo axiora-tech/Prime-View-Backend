@@ -296,10 +296,48 @@ export class PlotsService {
 
       const withStatus = attachDisplayStatus(disputeDetails?.reason ? { ...plot, disputeReason: disputeDetails.reason } : plot);
 
+      let lastPriceChange: {
+        previousPrice: number;
+        newPrice: number;
+        difference: number;
+        reason: string;
+        changedBy: string;
+        timestamp: string;
+        bookingRequestId?: string | null;
+      } | null = null;
+
+      try {
+        const lastPriceAudit = await tx.auditEntry.findFirst({
+          where: {
+            entityType: 'plot',
+            entityId: plot.id,
+            action: 'PLOT_PRICE_UPDATED',
+          },
+          orderBy: { timestamp: 'desc' },
+        });
+
+        if (lastPriceAudit) {
+          const oldVal = (lastPriceAudit.oldValue || {}) as any;
+          const newVal = (lastPriceAudit.newValue || {}) as any;
+          const prevPrice = typeof oldVal.price === 'number' ? oldVal.price : Number(oldVal.price) || 0;
+          const approvedPrice = typeof newVal.price === 'number' ? newVal.price : Number(newVal.price) || Number(plot.price);
+          lastPriceChange = {
+            previousPrice: prevPrice,
+            newPrice: approvedPrice,
+            difference: typeof newVal.difference === 'number' ? newVal.difference : approvedPrice - prevPrice,
+            reason: newVal.reason || lastPriceAudit.details || 'Approved price adjustment',
+            changedBy: newVal.approver || lastPriceAudit.actorName || lastPriceAudit.actorId,
+            timestamp: lastPriceAudit.timestamp ? lastPriceAudit.timestamp.toISOString() : new Date().toISOString(),
+            bookingRequestId: newVal.bookingRequestId || null,
+          };
+        }
+      } catch {}
+
       return {
         ...withStatus,
         disputeDetails,
         lockedByName,
+        lastPriceChange,
       };
     });
   }
@@ -1940,7 +1978,12 @@ export class PlotsService {
           entityId: plotId,
           details: `Updated price for plot ${plot.plotNumber} from PKR ${oldPrice.toLocaleString()} to PKR ${newPrice.toLocaleString()}`,
           oldValue: { price: oldPrice },
-          newValue: { price: newPrice },
+          newValue: {
+            price: newPrice,
+            difference: newPrice - oldPrice,
+            reason: dto.reason || 'Master plot price updated',
+            approver: session.fullName || session.username,
+          },
         },
       });
 
